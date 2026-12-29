@@ -1,0 +1,530 @@
+# The file as a whole: where its objects are, and what opens them if there is a password.
+
+import bytes
+import crypto
+import lists
+import maps
+import math
+import options
+import pdf.ciphers
+import pdf.filters
+import pdf.syntax
+import results
+import strings
+
+pub struct Document do
+  data: Bytes
+  places: Map[Int, Place]
+  trailer: Map[String, Value]
+  # The objects that are in streams, which are unpacked once.
+  packed: Map[Int, Packed] = {}
+  lock: Option[Lock] = None
+end
+
+pub type Place = At(offset: Int) | In(stream: Int)
+
+struct Packed do
+  data: Bytes
+  offsets: Map[Int, Int]
+end
+
+struct Lock do
+  key: Bytes
+  streams: Method
+  texts: Method
+  has_open_metadata: Bool
+end
+
+type Method = Open | Rc4 | Aes | Aes256
+
+# So much may come out of one stream.
+MOST = 100_000_000
+
+pub fn open(data: Bytes, password: String) Result[Document, String] do
+  # Some have something in front, and all places count from the PDF itself.
+  start = bytes.find(bytes.slice(data, 0, 2048), b"%PDF-")
+  if start == None and bytes.find(data, b" obj") == None do return Err("this is no PDF file") end
+  data = bytes.slice(data, options.unwrap_or(start, 0), bytes.length(data))
+  match opened(as_written(data), password) do
+    Ok(document) when page_root(document) != None -> Ok(document)
+    Err(why) when strings.contains(why, "password") -> Err(why)
+    # The list of the objects is broken, so all of the file is searched for them.
+    _ -> do
+      document = opened(searched(data), password)?
+      if page_root(document) == None do Err("this PDF file is broken: it has no pages") else Ok(document) end
+    end
+  end
+end
+
+fn opened(document: Document, password: String) Result[Document, String] do
+  document = match maps.get(document.trailer, "Encrypt") do
+    None -> document
+    Some(syntax.Null) -> document
+    Some(value) -> document with (lock: Some(unlock(document, syntax.as_fields(load(document, value)), password)?))
+  end
+  streams = lists.filter_map(maps.values(document.places), p -> match p do
+    In(stream) -> Some(stream)
+    _ -> None
+  end) |> lists.unique
+  Ok(document with (packed: maps.from(lists.filter_map(streams, n -> options.map(packed(document, n), p -> (n, p))))))
+end
+
+## Whether a password is missing to open this file.
+pub fn is_locked(data: Bytes) Bool do
+  match open(data, "") do
+    Err(why) -> strings.contains(why, "password")
+    Ok(_) -> false
+  end
+end
+
+fn page_root(document: Document) Option[Map[String, Value]] do
+  root = syntax.as_fields(field(document, document.trailer, "Root"))
+  pages = syntax.as_fields(field(document, root, "Pages"))
+  if maps.has_key(pages, "Kids") do Some(pages) else None end
+end
+
+# ---- where the objects are
+
+struct Found do
+  places: Map[Int, Place] = {}
+  trailer: Map[String, Value] = {}
+end
+
+# The end of the file says where the list is, and that where the one of the version before it is.
+fn as_written(data: Bytes) Document do
+  size = bytes.length(data)
+  tail = bytes.slice(data, size - 2048, size)
+  found = match bytes.find_last(tail, b"startxref") do
+    None -> Found()
+    Some(i) -> match syntax.read(tail, i + 9)[0] do
+      syntax.Whole(at) -> list_from(data, [at], [], Found())
+      _ -> Found()
+    end
+  end
+  # One wrong place is enough for not trusting any.
+  is_right = lists.all(maps.entries(found.places), (n, place) -> match place do
+    At(offset) -> header(data, offset) |> options.map(h -> h[0] == n) |> options.unwrap_or(false)
+    In(_) -> true
+  end)
+  if is_right do Document(data:, places: found.places, trailer: found.trailer) else searched(data) end
+end
+
+fn list_from(data: Bytes, open: List[Int], seen: List[Int], found: Found) Found do
+  if open == [] do return found end
+  at, open = (open[0], lists.drop(open, 1))
+  if lists.contains(seen, at) or at < 0 or lists.length(seen) > 1000 do return list_from(data, open, seen, found) end
+  seen = lists.append(seen, at)
+  word, behind = syntax.read(data, at)
+  found, trailer = if word == syntax.Word(word: "xref") do
+    sections(data, behind, found)
+  else
+    in_stream(data, at, found)
+  end
+  # The newest one counts.
+  found = found with (trailer: maps.merge(trailer, found.trailer))
+  others = lists.filter_map(["XRefStm", "Prev"], name -> options.then(maps.get(trailer, name), syntax.as_int))
+  list_from(data, others + open, seen, found)
+end
+
+fn sections(data: Bytes, at: Int, found: Found) (Found, Map[String, Value]) do
+  first, behind = syntax.read(data, at)
+  match first do
+    syntax.Whole(from) -> do
+      count, behind = syntax.read(data, behind)
+      match count do
+        syntax.Whole(count) -> do
+          behind, places = rows(data, behind, from, count, found.places)
+          sections(data, behind, found with (places:))
+        end
+        _ -> (found, {})
+      end
+    end
+    syntax.Word("trailer") -> (found, syntax.as_fields(syntax.read(data, behind)[0]))
+    _ -> (found, {})
+  end
+end
+
+fn rows(data: Bytes, at: Int, number: Int, left: Int, places: Map[Int, Place]) (Int, Map[Int, Place]) do
+  if left <= 0 do return (at, places) end
+  offset, behind = syntax.read(data, at)
+  _, behind = syntax.read(data, behind)
+  kind, behind = syntax.read(data, behind)
+  match (offset, kind) do
+    (syntax.Whole(offset), syntax.Word("n")) -> do
+      is_new = offset > 0 and not maps.has_key(places, number)
+      rows(data, behind, number + 1, left - 1, if is_new do maps.put(places, number, At(offset:)) else places end)
+    end
+    (syntax.Whole(_), syntax.Word("f")) -> rows(data, behind, number + 1, left - 1, places)
+    # Fewer than there should be.
+    _ -> (at, places)
+  end
+end
+
+# Newer files have the list in a stream, as numbers of a fixed width.
+fn in_stream(data: Bytes, at: Int, found: Found) (Found, Map[String, Value]) do
+  document = Document(data:, places: {}, trailer: {})
+  value = options.unwrap_or(object_at(document, at), syntax.Null)
+  how = syntax.as_fields(value)
+  widths = lists.filter_map(syntax.as_items(options.unwrap_or(maps.get(how, "W"), syntax.Null)), syntax.as_int)
+  if lists.length(widths) < 3 or lists.any(widths, w -> w < 0 or w > 8) do return (found, {}) end
+  match unpacked(document, value) do
+    Err(_) -> (found, {})
+    Ok(all) -> do
+      size = options.then(maps.get(how, "Size"), syntax.as_int) |> options.unwrap_or(0)
+      index = lists.filter_map(syntax.as_items(options.unwrap_or(maps.get(how, "Index"), syntax.Null)), syntax.as_int)
+      parts = lists.chunk(if index == [] do [0, size] else index end, 2)
+      places, _ = lists.reduce(parts, (found.places, 0), (so_far, part) -> do
+        places, at = so_far
+        if lists.length(part) < 2 do so_far else stream_rows(all, at, widths, part[0], part[1], places) end
+      end)
+      (found with (places:), how)
+    end
+  end
+end
+
+fn stream_rows(all: Bytes, at: Int, widths: List[Int], number: Int, left: Int, places: Map[Int, Place]) (Map[Int, Place], Int) do
+  a, b, c = (widths[0], widths[1], widths[2])
+  if left <= 0 or at + a + b + c > bytes.length(all) or a + b + c == 0 do return (places, at) end
+  kind = if a == 0 do 1 else big(all, at, a) end
+  value = big(all, at + a, b)
+  place = match kind do
+    1 -> Some(At(offset: value))
+    2 -> Some(In(stream: value))
+    _ -> None
+  end
+  places = match place do
+    Some(place) when not maps.has_key(places, number) -> maps.put(places, number, place)
+    _ -> places
+  end
+  stream_rows(all, at + a + b + c, widths, number + 1, left - 1, places)
+end
+
+fn big(data: Bytes, at: Int, count: Int) Int do
+  lists.reduce(bytes.to_list(bytes.slice(data, at, at + count)), 0, (sum, b) -> if sum > 1_000_000_000_000 do sum else sum * 256 + math.to_int(b) end)
+end
+
+# Looks for everything like `12 0 obj`.
+fn searched(data: Bytes) Document do
+  places = objects_from(data, 0, {})
+  document = Document(data:, places:, trailer: {})
+  values = lists.map(maps.entries(places), (n, place) -> (n, match place do
+    At(offset) -> syntax.as_fields(options.unwrap_or(object_at(document, offset), syntax.Null))
+    _ -> {}
+  end))
+  is_kind = (fields, kind) -> maps.get(fields, "Type") == Some(syntax.Name(name: kind))
+  lists_there = lists.filter(values, (_, fields) -> is_kind(fields, "XRef")) |> lists.map(v -> v[1])
+  trailer = lists.reduce(trailers(data, 0, []) + lists_there, {}, (all, one) -> maps.merge(all, one))
+  trailer = if maps.has_key(trailer, "Root") do trailer else match lists.find(values, (_, fields) -> is_kind(fields, "Catalog")) do
+      Some((n, _)) -> maps.put(trailer, "Root", syntax.Ref(number: n))
+      None -> trailer
+  end end
+  document = document with (trailer:)
+  if maps.has_key(trailer, "Encrypt") do
+    # What is inside of streams is only known with the password, so `open` does it.
+    return document with (places: maps.merge(places, maps.from(lists.filter(values, (_, f) -> is_kind(f, "ObjStm")) |> lists.map(v -> (-v[0], In(stream: v[0]))))))
+  end
+  inside = lists.filter(values, (_, fields) -> is_kind(fields, "ObjStm")) |> lists.flat_map((n, _) -> match packed(document, n) do
+    Some(p) -> lists.map(maps.keys(p.offsets), number -> (number, In(stream: n)))
+    None -> []
+  end)
+  document with (places: maps.merge(maps.from(inside), places))
+end
+
+fn objects_from(data: Bytes, from: Int, places: Map[Int, Place]) Map[Int, Place] do
+  match syntax.find(data, b" obj", from) do
+    None -> places
+    Some(at) -> do
+      # Back over `12 0`.
+      zero = back_digits(data, at - 1)
+      gap = back_spaces(data, zero)
+      start = back_digits(data, gap) + 1
+      places = if zero < at - 1 and gap < zero and start <= gap do
+        match syntax.read(data, start)[0] do
+          syntax.Whole(n) -> maps.put(places, n, At(offset: start))
+          _ -> places
+        end
+      else
+        places
+      end
+      objects_from(data, at + 4, places)
+    end
+  end
+end
+
+fn back_digits(data: Bytes, i: Int) Int, do: if i >= 0 and syntax.is_digit(syntax.at(data, i)) do back_digits(data, i - 1) else i end
+fn back_spaces(data: Bytes, i: Int) Int, do: if i >= 0 and syntax.is_space(syntax.at(data, i)) do back_spaces(data, i - 1) else i end
+
+fn trailers(data: Bytes, from: Int, done: List[Map[String, Value]]) List[Map[String, Value]] do
+  match syntax.find(data, b"trailer", from) do
+    None -> done
+    Some(at) -> trailers(data, at + 7, lists.append(done, syntax.as_fields(syntax.read(data, at + 7)[0])))
+  end
+end
+
+# ---- objects
+
+# The number and the generation of the object there, and where its value begins.
+fn header(data: Bytes, at: Int) Option[(Int, Int, Int)] do
+  number, behind = syntax.read(data, at)
+  generation, behind = syntax.read(data, behind)
+  word, behind = syntax.read(data, behind)
+  match (number, generation, word) do
+    (syntax.Whole(n), syntax.Whole(g), syntax.Word("obj")) -> Some((n, g, behind))
+    _ -> None
+  end
+end
+
+fn object_at(document: Document, at: Int) Option[Value] do
+  number, generation, start = header(document.data, at)?
+  value, behind = syntax.read(document.data, start)
+  word, behind = syntax.read(document.data, behind)
+  match (value, word) do
+    (syntax.Fields(fields), syntax.Word("stream")) -> do
+      data = document.data
+      first = syntax.at(data, behind)
+      from = if first == 13 and syntax.at(data, behind + 1) == 10 do behind + 2 elsif first == 10 or first == 13 do behind + 1 else behind end
+      length = options.then(maps.get(fields, "Length"), l -> length_of(document, l))
+      raw = bytes.slice(data, from, stream_end(data, from, options.unwrap_or(length, -1)))
+      Some(decrypted(document, syntax.Stream(fields:, data: raw), number, generation))
+    end
+    _ -> Some(decrypted(document, value, number, generation))
+  end
+end
+
+# The length can be another object. That is read here and not with `load`, as it could be this stream itself.
+fn length_of(document: Document, value: Value) Option[Int] do
+  match value do
+    syntax.Ref(number) -> match maps.get(document.places, number)? do
+      At(offset) -> do
+        _, _, start = header(document.data, offset)?
+        syntax.as_int(syntax.read(document.data, start)[0])
+      end
+      In(stream) -> do
+        inside = maps.get(document.packed, stream)?
+        syntax.as_int(syntax.read(inside.data, maps.get(inside.offsets, number)?)[0])
+      end
+    end
+    _ -> syntax.as_int(value)
+  end
+end
+
+# The length is often wrong.
+fn stream_end(data: Bytes, from: Int, length: Int) Int do
+  if length >= 0 and from + length <= bytes.length(data) do
+    after = syntax.past_space(data, from + length)
+    if bytes.slice(data, after, after + 9) == b"endstream" do return from + length end
+  end
+  match syntax.find(data, b"endstream", from) do
+    None -> bytes.length(data)
+    Some(at) -> if syntax.at(data, at - 1) == 10 and syntax.at(data, at - 2) == 13 do at - 2 elsif syntax.is_space(syntax.at(data, at - 1)) do at - 1 else at end
+  end
+end
+
+fn packed(document: Document, number: Int) Option[Packed] do
+  value = match maps.get(document.places, number) do
+    Some(At(offset)) -> object_at(document, offset)?
+    _ -> return None
+  end
+  how = syntax.as_fields(value)
+  count = syntax.as_int(field(document, how, "N"))?
+  first = syntax.as_int(field(document, how, "First"))?
+  data = results.ok(unpacked(document, value))?
+  Some(Packed(data:, offsets: maps.from(offsets(data, 0, count, first, []))))
+end
+
+fn offsets(data: Bytes, at: Int, left: Int, first: Int, done: List[(Int, Int)]) List[(Int, Int)] do
+  if left <= 0 do return done end
+  number, behind = syntax.read(data, at)
+  offset, behind = syntax.read(data, behind)
+  match (number, offset) do
+    (syntax.Whole(n), syntax.Whole(o)) -> offsets(data, behind, left - 1, first, lists.append(done, (n, first + o)))
+    _ -> done
+  end
+end
+
+## Returns the object to which a value refers, or the value itself.
+pub fn load(document: Document, value: Value) Value, do: load_from(document, value, 0)
+
+fn load_from(document: Document, value: Value, depth: Int) Value do
+  match value do
+    syntax.Ref(number) -> do
+      if depth > 20 do return syntax.Null end
+      found = match maps.get(document.places, number) do
+        Some(At(offset)) -> object_at(document, offset)
+        Some(In(stream)) -> do
+          options.then(maps.get(document.packed, stream), p -> options.map(maps.get(p.offsets, number), at -> syntax.read(p.data, at)[0]))
+        end
+        None -> do
+          # Of a file with a password whose list is broken.
+          lists.filter_map(maps.values(document.packed), p -> options.map(maps.get(p.offsets, number), at -> syntax.read(p.data, at)[0])) |> lists.first
+        end
+      end
+      load_from(document, options.unwrap_or(found, syntax.Null), depth + 1)
+    end
+    _ -> value
+  end
+end
+
+## Returns the field of a dictionary, without references.
+pub fn field(document: Document, fields: Map[String, Value], name: String) Value do
+  match maps.get(fields, name) do
+    Some(value) -> load(document, value)
+    None -> syntax.Null
+  end
+end
+
+## Returns the content of a stream.
+pub fn unpacked(document: Document, value: Value) Result[Bytes, String] do
+  match value do
+    syntax.Stream(fields, data) -> do
+      get = (long, short) -> match field(document, fields, long) do
+        syntax.Null -> field(document, fields, short)
+        other -> other
+      end
+      listed = value -> match value do
+        syntax.Items(items) -> lists.map(items, i -> load(document, i))
+        syntax.Null -> []
+        other -> [other]
+      end
+      names = lists.filter_map(listed(get("Filter", "F")), syntax.as_name)
+      if lists.length(names) > 10 do return Err("a stream is packed too many times") end
+      how = listed(get("DecodeParms", "DP"))
+      lists.reduce(lists.enumerate(names), Ok(data), (data, pair) -> do
+        i, name = pair
+        settings = syntax.as_fields(options.unwrap_or(lists.get(how, i), syntax.Null)) |> maps.map_values(v -> load(document, v))
+        results.then(data, d -> filters.unpack(name, d, settings, MOST))
+      end)
+    end
+    _ -> Err("this is no stream")
+  end
+end
+
+# ---- passwords
+
+fn decrypted(document: Document, value: Value, number: Int, generation: Int) Value do
+  match document.lock do
+    None -> value
+    Some(lock) -> match value do
+      syntax.Stream(fields, data) -> do
+        kind = maps.get(fields, "Type")
+        is_open = kind == Some(syntax.Name(name: "XRef")) or lock.has_open_metadata and kind == Some(syntax.Name(name: "Metadata"))
+        filter = syntax.as_items(options.unwrap_or(maps.get(fields, "Filter"), syntax.Null))
+        is_open = is_open or lists.contains(filter, syntax.Name(name: "Crypt")) or maps.get(fields, "Filter") == Some(syntax.Name(name: "Crypt"))
+        syntax.Stream(fields: maps.map_values(fields, v -> with_texts(lock, v, number, generation)), data: if is_open do data else opened_data(lock, lock.streams, data, number, generation) end)
+      end
+      _ -> with_texts(lock, value, number, generation)
+    end
+  end
+end
+
+fn with_texts(lock: Lock, value: Value, number: Int, generation: Int) Value do
+  match value do
+    syntax.Text(data) -> syntax.Text(data: opened_data(lock, lock.texts, data, number, generation))
+    syntax.Items(items) -> syntax.Items(items: lists.map(items, v -> with_texts(lock, v, number, generation)))
+    syntax.Fields(fields) -> syntax.Fields(fields: maps.map_values(fields, v -> with_texts(lock, v, number, generation)))
+    _ -> value
+  end
+end
+
+fn opened_data(lock: Lock, method: Method, data: Bytes, number: Int, generation: Int) Bytes do
+  own = salt -> bytes.slice(ciphers.md5(lock.key + little(number, 3) + little(generation, 2) + salt), 0, math.min(bytes.length(lock.key) + 5, 16))
+  match method do
+    Open -> data
+    Rc4 -> ciphers.rc4(own(b""), data)
+    Aes -> ciphers.aes_decrypt(own(b"sAlT"), data)
+    Aes256 -> ciphers.aes_decrypt(lock.key, data)
+  end
+end
+
+fn little(n: Int, count: Int) Bytes, do: bytes.from_list(lists.map(0..(count - 1), i -> U8(math.shift_right(n, 8 * i) % 256)))
+
+FILL = b"\x28\xbf\x4e\x5e\x4e\x75\x8a\x41\x64\x00\x4e\x56\xff\xfa\x01\x08\x2e\x2e\x00\xb6\xd0\x68\x3e\x80\x2f\x0c\xa9\xfe\x64\x53\x69\x7a"
+
+fn unlock(document: Document, how: Map[String, Value], password: String) Result[Lock, String] do
+  int = (name, normal) -> options.unwrap_or(syntax.as_int(field(document, how, name)), normal)
+  if field(document, how, "Filter") != syntax.Name(name: "Standard") do return Err("this file is not encrypted with a password, but in another way that is not supported") end
+  version, revision = (int("V", 0), int("R", 0))
+  if not lists.contains([1, 2, 4, 5], version) or revision < 2 or revision > 6 do return Err("this encryption is not supported (version #{version}, revision #{revision})") end
+  method = name -> do
+    if version < 4 do return Rc4 end
+    chosen = options.unwrap_or(syntax.as_name(field(document, how, name)), "Identity")
+    filter = syntax.as_fields(field(document, syntax.as_fields(field(document, how, "CF")), chosen))
+    match syntax.as_name(field(document, filter, "CFM")) do
+      Some("V2") -> Rc4
+      Some("AESV2") -> Aes
+      Some("AESV3") -> Aes256
+      _ -> Open
+    end
+  end
+  has_open_metadata = field(document, how, "EncryptMetadata") == syntax.Flag(value: false)
+  owner, user = (syntax.as_bytes(field(document, how, "O")), syntax.as_bytes(field(document, how, "U")))
+  key = if version == 5 do
+    newest_key(revision, strings.bytes(password), owner, user, syntax.as_bytes(field(document, how, "OE")), syntax.as_bytes(field(document, how, "UE")))
+  else
+    size = if version == 1 do 5 elsif version == 4 do 16 else math.clamp(int("Length", 40) / 8, 5, 16) end
+    id = match lists.first(syntax.as_items(field(document, document.trailer, "ID"))) do
+      Some(value) -> syntax.as_bytes(load(document, value))
+      None -> b""
+    end
+    more = little(math.mod(int("P", 0), 4_294_967_296), 4) + id + (if revision >= 4 and has_open_metadata do b"\xff\xff\xff\xff" else b"" end)
+    typed = bytes.from_list(lists.map(strings.code_points(password), c -> if c < 256 do U8(c) else U8(63) end))
+    old_key(revision, size, typed, bytes.slice(owner, 0, 32), user, more, id)
+  end
+  # Some only lock what is attached to them.
+  key = if key == None and method("StmF") == Open and method("StrF") == Open do Some(b"") else key end
+  match key do
+    Some(key) -> Ok(Lock(key:, streams: method("StmF"), texts: method("StrF"), has_open_metadata:))
+    None -> Err(if password == "" do "this file needs a password" else "the password is wrong" end)
+  end
+end
+
+fn old_key(revision: Int, size: Int, password: Bytes, owner: Bytes, user: Bytes, more: Bytes, id: Bytes) Option[Bytes] do
+  filled = p -> bytes.slice(p + FILL, 0, 32)
+  again = data -> if revision >= 3 do lists.reduce(1..50, data, (d, _) -> ciphers.md5(bytes.slice(d, 0, size))) else data end
+  rounds = (key, data, order) -> lists.reduce(order, data, (d, i) -> ciphers.rc4(bytes.from_list(lists.map(bytes.to_list(key), b -> U8(math.bit_xor(math.to_int(b), i)))), d))
+  as_user = p -> do
+    key = bytes.slice(again(ciphers.md5(filled(p) + owner + more)), 0, size)
+    is_right = if revision == 2 do
+      ciphers.rc4(key, FILL) == bytes.slice(user, 0, 32)
+    else
+      rounds(key, ciphers.md5(FILL + id), 0..19) == bytes.slice(user, 0, 16)
+    end
+    if is_right do Some(key) else None end
+  end
+  match as_user(password) do
+    Some(key) -> Some(key)
+    None -> do
+      # As the password of the owner, it opens the other one.
+      key = bytes.slice(again(ciphers.md5(filled(password))), 0, size)
+      as_user(if revision == 2 do ciphers.rc4(key, owner) else rounds(key, owner, lists.reverse(0..19)) end)
+    end
+  end
+end
+
+fn newest_key(revision: Int, password: Bytes, owner: Bytes, user: Bytes, owner_key: Bytes, user_key: Bytes) Option[Bytes] do
+  password = bytes.slice(password, 0, 127)
+  sum = (salt, more) -> if revision == 6 do slow_sum(password, salt, more) else crypto.sha256(password + salt + more) end
+  zeros = bytes.from_list(lists.repeat(U8(0), 16))
+  own = bytes.slice(user, 0, 48)
+  if sum(bytes.slice(user, 32, 40), b"") == bytes.slice(user, 0, 32) do
+    Some(ciphers.aes_decrypt(sum(bytes.slice(user, 40, 48), b""), zeros, bytes.slice(user_key, 0, 32)))
+  elsif sum(bytes.slice(owner, 32, 40), own) == bytes.slice(owner, 0, 32) do
+    Some(ciphers.aes_decrypt(sum(bytes.slice(owner, 40, 48), own), zeros, bytes.slice(owner_key, 0, 32)))
+  else
+    None
+  end
+end
+
+fn slow_sum(password: Bytes, salt: Bytes, more: Bytes) Bytes, do: slow_from(password, more, crypto.sha256(password + salt + more), 0)
+
+fn slow_from(password: Bytes, more: Bytes, key: Bytes, round: Int) Bytes do
+  data = bytes.join(lists.repeat(password + key + more, 64))
+  mixed = ciphers.aes_encrypt(bytes.slice(key, 0, 16), bytes.slice(key, 16, 32), data)
+  key = match lists.sum(lists.map(bytes.to_list(bytes.slice(mixed, 0, 16)), b -> math.to_int(b))) % 3 do
+    0 -> crypto.sha256(mixed)
+    1 -> ciphers.sha384(mixed)
+    _ -> crypto.sha512(mixed)
+  end
+  round = round + 1
+  if round >= 64 and syntax.at(mixed, bytes.length(mixed) - 1) <= round - 32 do bytes.slice(key, 0, 32) else slow_from(password, more, key, round) end
+end

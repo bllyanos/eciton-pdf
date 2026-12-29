@@ -1,0 +1,231 @@
+# What the font files inside of a PDF know about their characters. This is only asked if the PDF itself does not say it.
+
+import assets
+import bytes
+import lists
+import maps
+import math
+import options
+import pdf.syntax
+import strings
+
+NAMES = lists.map(strings.lines(assets.text("data/names.txt")), line -> strings.split(line, ","))
+
+## Something that a font file says about a glyph.
+pub type Known = Code(unicode: Int) | Called(name: String)
+
+## A font file: what its glyphs are, by their number, and which glyph a code has.
+pub struct Inside do
+  glyphs: Map[Int, Known] = {}
+  codes: Map[Int, Int] = {}
+end
+
+fn two(data: Bytes, at: Int) Int do
+  high, low = (syntax.at(data, at), syntax.at(data, at + 1))
+  if low < 0 do 0 else high * 256 + low end
+end
+
+fn four(data: Bytes, at: Int) Int, do: two(data, at) * 65_536 + two(data, at + 2)
+
+fn part(data: Bytes, from: Int, size: Int) Bytes, do: bytes.slice(data, from, from + size)
+
+# ---- TrueType and OpenType
+
+pub fn read(data: Bytes) Inside do
+  start = bytes.slice(data, 0, 4)
+  if start == b"\x00\x01\x00\x00" or start == b"true" or start == b"OTTO" do
+    tables = maps.from(lists.map(0..(math.min(two(data, 4), 100) - 1), i -> do
+      at = 12 + 16 * i
+      (syntax.latin(part(data, at, 4)), part(data, four(data, at + 8), four(data, at + 12)))
+    end))
+    own = match maps.get(tables, "CFF ") do
+      Some(table) -> compact(table)
+      None -> Inside()
+    end
+    named = match maps.get(tables, "post") do
+      Some(table) -> maps.map_values(post(table), n -> Called(name: n))
+      None -> {}
+    end
+    unicode, codes = match maps.get(tables, "cmap") do
+      Some(table) -> cmaps(table)
+      None -> ({}, own.codes)
+    end
+    Inside(glyphs: maps.merge(maps.merge(own.glyphs, named), unicode), codes:)
+  elsif syntax.at(data, 0) == 1 and syntax.at(data, 1) == 0 do
+    compact(data)
+  else
+    Inside()
+  end
+end
+
+# Which character each glyph has, and which glyph each code of a font with own codes has.
+fn cmaps(table: Bytes) (Map[Int, Known], Map[Int, Int]) do
+  lists.reduce(0..(math.min(two(table, 2), 50) - 1), ({}, {}), (so_far, i) -> do
+    unicode, codes = so_far
+    at = 4 + 8 * i
+    platform, kind = (two(table, at), two(table, at + 2))
+    found = cmap(bytes.slice(table, four(table, at + 4), bytes.length(table)))
+    if platform == 0 or platform == 3 and (kind == 1 or kind == 10) do
+      # The first code of a glyph is the usual one.
+      unicode = lists.reduce(found, unicode, (all, pair) -> if maps.has_key(all, pair[1]) do all else maps.put(all, pair[1], Code(unicode: pair[0])) end)
+      (unicode, codes)
+    else
+      (unicode, lists.reduce(found, codes, (all, pair) -> maps.put(all, pair[0] % 256, pair[1])))
+    end
+  end)
+end
+
+# Pairs of a code and a glyph.
+fn cmap(t: Bytes) List[(Int, Int)] do
+  found = match two(t, 0) do
+    0 -> lists.map(0..255, c -> (c, math.max(syntax.at(t, 6 + c), 0)))
+    6 -> do
+      first = two(t, 6)
+      lists.map(0..(two(t, 8) - 1), i -> (first + i, two(t, 10 + 2 * i)))
+    end
+    4 -> do
+      size = two(t, 6)
+      count = size / 2
+      lists.flat_map(0..(count - 1), i -> do
+        end_code, start = (two(t, 14 + 2 * i), two(t, 16 + size + 2 * i))
+        delta, offset_at = (two(t, 16 + 2 * size + 2 * i), 16 + 3 * size + 2 * i)
+        offset = two(t, offset_at)
+        if start > end_code or start == 65_535 do return [] end
+        lists.map(start..end_code, c -> do
+          if offset == 0 do return (c, (c + delta) % 65_536) end
+          glyph = two(t, offset_at + offset + 2 * (c - start))
+          (c, if glyph == 0 do 0 else (glyph + delta) % 65_536 end)
+        end)
+      end)
+    end
+    12 -> do
+      count = math.min(four(t, 12), bytes.length(t) / 12)
+      lists.flat_map(0..(count - 1), i -> do
+        start, end_code, glyph = (four(t, 16 + 12 * i), four(t, 20 + 12 * i), four(t, 24 + 12 * i))
+        if start > end_code or end_code - start > 65_535 do [] else lists.map(start..end_code, c -> (c, glyph + c - start)) end
+      end)
+    end
+    _ -> []
+  end
+  lists.filter(found, pair -> pair[1] != 0)
+end
+
+fn post(t: Bytes) Map[Int, String] do
+  standard = NAMES[1]
+  match four(t, 0) do
+    65_536 -> maps.from(lists.enumerate(standard))
+    131_072 -> do
+      count = two(t, 32)
+      own = pascal(t, 34 + 2 * count, [])
+      maps.from(lists.filter_map(0..(count - 1), glyph -> do
+        i = two(t, 34 + 2 * glyph)
+        options.map(if i < 258 do lists.get(standard, i) else lists.get(own, i - 258) end, name -> (glyph, name))
+      end))
+    end
+    _ -> {}
+  end
+end
+
+fn pascal(t: Bytes, at: Int, done: List[String]) List[String] do
+  size = syntax.at(t, at)
+  if size < 0 do done else pascal(t, at + 1 + size, lists.append(done, syntax.latin(part(t, at + 1, size)))) end
+end
+
+# ---- CFF, the compact form of Type 1
+
+fn compact(t: Bytes) Inside do
+  _, at = index(t, syntax.at(t, 2))
+  tops, at = index(t, at)
+  texts, _ = index(t, at)
+  top = match lists.first(tops) do
+    Some(data) -> dictionary(data, 0, [], {})
+    None -> return Inside()
+  end
+  name = n -> if n < 391 do lists.get(NAMES[0], n) else options.map(lists.get(texts, n - 391), syntax.latin) end
+  glyphs = match maps.get(top, 17) do
+    Some([at]) -> two(t, at)
+    _ -> return Inside()
+  end
+  # Of a font with numbers instead of names, they say nothing about the characters.
+  if maps.has_key(top, 1230) do return Inside() end
+  numbers = match maps.get(top, 15) do
+    Some([at]) when at > 2 -> charset(t, at, glyphs)
+    _ -> lists.map(1..math.min(math.max(glyphs - 1, 1), 228), n -> n)
+  end
+  names = lists.filter_map(lists.enumerate(numbers), (i, n) -> options.map(name(n), text -> (i + 1, Called(name: text))))
+  codes = match maps.get(top, 16) do
+    Some([at]) when at > 1 -> own_codes(t, at)
+    _ -> {}
+  end
+  Inside(glyphs: maps.from(names), codes:)
+end
+
+# A list of data, and what is behind it.
+fn index(t: Bytes, at: Int) (List[Bytes], Int) do
+  count = two(t, at)
+  if count == 0 do return ([], at + 2) end
+  size = syntax.at(t, at + 2)
+  if size < 1 or size > 4 do return ([], bytes.length(t)) end
+  offset = i -> lists.reduce(0..(size - 1), 0, (sum, k) -> sum * 256 + math.max(syntax.at(t, at + 3 + i * size + k), 0))
+  start = at + 2 + (count + 1) * size
+  (lists.map(0..(count - 1), i -> bytes.slice(t, start + offset(i), start + offset(i + 1))), start + offset(count))
+end
+
+# The numbers before each operator. One with two bytes is 1200 and the second.
+fn dictionary(t: Bytes, i: Int, before: List[Int], done: Map[Int, List[Int]]) Map[Int, List[Int]] do
+  b = syntax.at(t, i)
+  more = syntax.at(t, i + 1)
+  if b == -1 do
+    done
+  elsif b == 12 do
+    dictionary(t, i + 2, [], maps.put(done, 1200 + more, before))
+  elsif b <= 21 do
+    dictionary(t, i + 1, [], maps.put(done, b, before))
+  elsif b == 28 do
+    n = two(t, i + 1)
+    dictionary(t, i + 3, lists.append(before, if n > 32_767 do n - 65_536 else n end), done)
+  elsif b == 29 do
+    dictionary(t, i + 5, lists.append(before, four(t, i + 1)), done)
+  elsif b == 30 do
+    dictionary(t, past_real(t, i + 1), lists.append(before, 0), done)
+  elsif b >= 32 and b <= 246 do
+    dictionary(t, i + 1, lists.append(before, b - 139), done)
+  elsif b >= 247 and b <= 250 do
+    dictionary(t, i + 2, lists.append(before, (b - 247) * 256 + more + 108), done)
+  elsif b >= 251 and b <= 254 do
+    dictionary(t, i + 2, lists.append(before, -(b - 251) * 256 - more - 108), done)
+  else
+    dictionary(t, i + 1, before, done)
+  end
+end
+
+fn past_real(t: Bytes, i: Int) Int do
+  b = syntax.at(t, i)
+  if b == -1 or b % 16 == 15 or b / 16 == 15 do i + 1 else past_real(t, i + 1) end
+end
+
+fn charset(t: Bytes, at: Int, glyphs: Int) List[Int] do
+  kind = syntax.at(t, at)
+  if kind == 0 do lists.map(0..(glyphs - 2), i -> two(t, at + 1 + 2 * i)) else ranges(t, at + 1, if kind == 1 do 1 else 2 end, glyphs - 1, []) end
+end
+
+fn ranges(t: Bytes, at: Int, size: Int, count: Int, done: List[Int]) List[Int] do
+  if lists.length(done) >= count or at + 2 > bytes.length(t) do return done end
+  first = two(t, at)
+  left = if size == 1 do math.max(syntax.at(t, at + 2), 0) else two(t, at + 2) end
+  ranges(t, at + 2 + size, size, count, done + lists.map(first..(first + left), n -> n))
+end
+
+fn own_codes(t: Bytes, at: Int) Map[Int, Int] do
+  kind, count = (syntax.at(t, at) % 128, math.max(syntax.at(t, at + 1), 0))
+  if kind == 0 do
+    maps.from(lists.map(1..count, i -> (syntax.at(t, at + 1 + i), i)))
+  else
+    _, done = lists.reduce(0..(count - 1), (1, {}), (so_far, i) -> do
+      glyph, done = so_far
+      first, left = (syntax.at(t, at + 2 + 2 * i), math.max(syntax.at(t, at + 3 + 2 * i), 0))
+      (glyph + left + 1, lists.reduce(0..left, done, (done, k) -> maps.put(done, first + k, glyph + k)))
+    end)
+    done
+  end
+end

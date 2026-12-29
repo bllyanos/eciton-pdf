@@ -1,0 +1,308 @@
+# Goes through the commands of a page, and notes where which text stands.
+
+import bytes
+import lists
+import maps
+import math
+import options
+import pdf.document
+import pdf.fonts
+import pdf.syntax
+import results
+import strings
+
+## Some characters that stand together, in the coordinates of the page: `y` goes up from the bottom.
+pub struct Piece do
+  text: String
+  x: Float
+  y: Float
+  # Where it ends.
+  to_x: Float
+  to_y: Float
+  size: Float
+  font: String
+  # Whether something else than a space follows.
+  is_open: Bool = true
+end
+
+struct Matrix do
+  a: Float
+  b: Float
+  c: Float
+  d: Float
+  e: Float
+  f: Float
+end
+
+fn grid(a: Float, b: Float, c: Float, d: Float, e: Float, f: Float) Matrix, do: Matrix(a:, b:, c:, d:, e:, f:)
+
+SAME = Matrix(a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0)
+
+struct Look do
+  page: Matrix
+  font: Font
+  size: Float = 0.0
+  spacing: Float = 0.0
+  gap: Float = 0.0
+  stretch: Float = 1.0
+  leading: Float = 0.0
+  rise: Float = 0.0
+end
+
+struct Run do
+  look: Look
+  saved: List[Look] = []
+  text: Matrix
+  line: Matrix
+  pieces: List[Piece] = []
+  # The fonts of this page, by their name in the resources and their object.
+  known: Map[Value, Font]
+  steps: Int = 0
+  # Why some text may be missing.
+  problem: Option[String] = None
+end
+
+# So many commands one page may have, together with all that it repeats.
+MOST_STEPS = 3_000_000
+DEEPEST = 12
+
+fn combined(m: Matrix, n: Matrix) Matrix do
+  grid(m.a * n.a + m.b * n.c, m.a * n.b + m.b * n.d, m.c * n.a + m.d * n.c, m.c * n.b + m.d * n.d, m.e * n.a + m.f * n.c + n.e, m.e * n.b + m.f * n.d + n.f)
+end
+
+## Returns the pieces of a page in the order in which they are painted, and all fonts that were read so far.
+pub fn paint(file: Document, data: Bytes, resources: Map[String, Value], known: Map[Value, Font]) Result[(List[Piece], Map[Value, Font]), String] do
+  run = through(file, data, resources, Run(look: Look(page: SAME, font: fonts.unknown()), text: SAME, line: SAME, known:), 0)
+  match run.problem do
+    Some(why) -> Err(why)
+    None -> Ok((run.pieces, run.known))
+  end
+end
+
+## Goes on with something that lies above the page, like the content of a field in a form. `rect` is where.
+pub fn paint_above(file: Document, value: Value, rect: List[Float], known: Map[Value, Font]) Result[(List[Piece], Map[Value, Font]), String] do
+  fields = syntax.as_fields(value)
+  numbers = name -> lists.filter_map(syntax.as_items(document.field(file, fields, name)), v -> syntax.as_float(document.load(file, v)))
+  box, own = (numbers("BBox"), numbers("Matrix"))
+  if lists.length(box) != 4 do return Ok(([], known)) end
+  own = if lists.length(own) == 6 do grid(own[0], own[1], own[2], own[3], own[4], own[5]) else SAME end
+  # The box, turned as the matrix says, has to fill the place.
+  corners = lists.map([(0, 1), (2, 1), (0, 3), (2, 3)], (i, k) -> combined(grid(1.0, 0.0, 0.0, 1.0, box[i], box[k]), own))
+  xs, ys = (lists.map(corners, c -> c.e), lists.map(corners, c -> c.f))
+  x, y = (options.unwrap(lists.min(xs)), options.unwrap(lists.min(ys)))
+  wide, high = (options.unwrap(lists.max(xs)) - x, options.unwrap(lists.max(ys)) - y)
+  if wide <= 0.0 or high <= 0.0 do return Ok(([], known)) end
+  a, d = ((rect[2] - rect[0]) / wide, (rect[3] - rect[1]) / high)
+  place = grid(a, 0.0, 0.0, d, rect[0] - x * a, rect[1] - y * d)
+  resources = syntax.as_fields(document.field(file, fields, "Resources"))
+  run = through(file, document.unpacked(file, value)?, resources, Run(look: Look(page: combined(own, place), font: fonts.unknown()), text: SAME, line: SAME, known:), 1)
+  match run.problem do
+    Some(why) -> Err(why)
+    None -> Ok((run.pieces, run.known))
+  end
+end
+
+fn through(file: Document, data: Bytes, resources: Map[String, Value], run: Run, depth: Int) Run, do: step(file, data, 0, resources, [], run, depth)
+
+fn step(file: Document, data: Bytes, at: Int, resources: Map[String, Value], before: List[Value], run: Run, depth: Int) Run do
+  value, behind = syntax.read(data, at)
+  match value do
+    syntax.End -> run
+    syntax.Word("BI") -> step(file, data, past_image(data, behind), resources, [], run, depth)
+    syntax.Word(word) -> do
+      if run.problem != None do return run end
+      if run.steps > MOST_STEPS do return run with (problem: Some("there is too much on this page")) end
+      run = command(file, word, before, resources, run with (steps: run.steps + 1), depth)
+      step(file, data, behind, resources, [], run, depth)
+    end
+    # No command takes so many.
+    _ -> step(file, data, behind, resources, lists.append(if lists.length(before) > 100 do [] else before end, value), run, depth)
+  end
+end
+
+# The data of a small image stands between the commands.
+fn past_image(data: Bytes, at: Int) Int do
+  match syntax.find(data, b"ID", at) do
+    None -> bytes.length(data)
+    Some(i) -> image_end(data, i + 2)
+  end
+end
+
+fn image_end(data: Bytes, at: Int) Int do
+  match syntax.find(data, b"EI", at) do
+    None -> bytes.length(data)
+    Some(i) -> do
+      after = syntax.at(data, i + 2)
+      # It can also be a part of the image, and then no readable commands follow.
+      is_end = syntax.is_space(syntax.at(data, i - 1)) and (after == -1 or syntax.is_space(after)) and lists.all(bytes.to_list(bytes.slice(data, i + 2, i + 12)), b -> do
+        n = math.to_int(b)
+        n >= 32 and n < 127 or syntax.is_space(n) and n != 0
+      end)
+      if is_end do i + 2 else image_end(data, i + 2) end
+    end
+  end
+end
+
+fn number(before: List[Value], i: Int) Float, do: options.then(lists.get(before, i), syntax.as_float) |> options.unwrap_or(0.0)
+
+fn matrix(before: List[Value]) Matrix, do: grid(number(before, 0), number(before, 1), number(before, 2), number(before, 3), number(before, 4), number(before, 5))
+
+fn command(file: Document, word: String, before: List[Value], resources: Map[String, Value], run: Run, depth: Int) Run do
+  look = run.look
+  match word do
+    "q" -> if lists.length(run.saved) > 500 do run else run with (saved: lists.append(run.saved, look)) end
+    "Q" -> match lists.last(run.saved) do
+      Some(old) -> run with (look: old, saved: lists.take(run.saved, lists.length(run.saved) - 1))
+      None -> run
+    end
+    "cm" -> run with (look: look with (page: combined(matrix(before), look.page)))
+    "BT" -> run with (text: SAME, line: SAME)
+    "Tf" -> do
+      font, known = match lists.first(before) do
+        Some(syntax.Name(name)) -> font_of(file, name, resources, run.known)
+        _ -> (look.font, run.known)
+      end
+      run with (look: look with (font:, size: number(before, 1)), known:)
+    end
+    "gs" -> do
+      # A state can have a font too.
+      states = syntax.as_fields(document.field(file, resources, "ExtGState"))
+      state_of = match lists.first(before) do
+        Some(syntax.Name(name)) -> syntax.as_fields(document.field(file, states, name))
+        _ -> {}
+      end
+      match syntax.as_items(document.field(file, state_of, "Font")) do
+        [font, size] -> do
+          font, known = font_from(file, font, run.known)
+          run with (look: look with (font:, size: options.unwrap_or(syntax.as_float(size), look.size)), known:)
+        end
+        _ -> run
+      end
+    end
+    "Tc" -> run with (look: look with (spacing: number(before, 0)))
+    "Tw" -> run with (look: look with (gap: number(before, 0)))
+    "Tz" -> run with (look: look with (stretch: number(before, 0) / 100.0))
+    "TL" -> run with (look: look with (leading: number(before, 0)))
+    "Ts" -> run with (look: look with (rise: number(before, 0)))
+    "Td" -> moved(run, number(before, 0), number(before, 1))
+    "TD" -> moved(run with (look: look with (leading: -number(before, 1))), number(before, 0), number(before, 1))
+    "Tm" -> run with (text: matrix(before), line: matrix(before))
+    "T*" -> moved(run, 0.0, -look.leading)
+    "Tj" -> shown(run, syntax.as_bytes(options.unwrap_or(lists.last(before), syntax.Null)))
+    "'" -> shown(moved(run, 0.0, -look.leading), syntax.as_bytes(options.unwrap_or(lists.last(before), syntax.Null)))
+    "\"" -> do
+      run = run with (look: look with (gap: number(before, 0), spacing: number(before, 1)))
+      shown(moved(run, 0.0, -look.leading), syntax.as_bytes(options.unwrap_or(lists.last(before), syntax.Null)))
+    end
+    "TJ" -> lists.reduce(syntax.as_items(options.unwrap_or(lists.last(before), syntax.Null)), run, (run, part) -> match part do
+      syntax.Text(data) -> shown(run, data)
+      other -> do
+        by = options.unwrap_or(syntax.as_float(other), 0.0)
+        look = run.look
+        run with (text: combined(grid(1.0, 0.0, 0.0, 1.0, -by * 0.001 * look.size * look.stretch, 0.0), run.text))
+      end
+    end)
+    "Do" -> match lists.first(before) do
+      Some(syntax.Name(name)) when depth < DEEPEST -> form(file, name, resources, run, depth)
+      _ -> run
+    end
+    _ -> run
+  end
+end
+
+fn moved(run: Run, x: Float, y: Float) Run do
+  line = combined(grid(1.0, 0.0, 0.0, 1.0, x, y), run.line)
+  run with (text: line, line:)
+end
+
+fn font_of(file: Document, name: String, resources: Map[String, Value], known: Map[Value, Font]) (Font, Map[Value, Font]) do
+  all = syntax.as_fields(document.field(file, resources, "Font"))
+  match maps.get(all, name) do
+    Some(value) -> font_from(file, value, known)
+    None -> (fonts.unknown(), known)
+  end
+end
+
+fn font_from(file: Document, value: Value, known: Map[Value, Font]) (Font, Map[Value, Font]) do
+  match maps.get(known, value) do
+    Some(font) -> (font, known)
+    None -> do
+      font = fonts.read(file, document.load(file, value))
+      (font, maps.put(known, value, font))
+    end
+  end
+end
+
+# A part of a page that is stored for itself, and can be there several times.
+fn form(file: Document, name: String, resources: Map[String, Value], run: Run, depth: Int) Run do
+  all = syntax.as_fields(document.field(file, resources, "XObject"))
+  value = document.field(file, all, name)
+  fields = syntax.as_fields(value)
+  if maps.get(fields, "Subtype") != Some(syntax.Name(name: "Form")) do return run end
+  is_stream = match value do
+    syntax.Stream(_, _) -> true
+    _ -> false
+  end
+  # Without content, there is nothing to paint.
+  if not is_stream do return run end
+  match document.unpacked(file, value) do
+    Err(why) -> run with (problem: Some(why))
+    Ok(data) -> do
+      own = lists.map(syntax.as_items(document.field(file, fields, "Matrix")), v -> document.load(file, v))
+      look = run.look
+      inside = if lists.length(own) == 6 do look with (page: combined(matrix(own), look.page)) else look end
+      own_resources = match document.field(file, fields, "Resources") do
+        syntax.Fields(found) -> found
+        _ -> resources
+      end
+      done = through(file, data, own_resources, run with (look: inside, saved: [], steps: run.steps + 50), depth + 1)
+      done with (look:, saved: run.saved, text: run.text, line: run.line)
+    end
+  end
+end
+
+# Less than this part of the size between two characters is no space.
+pub NEAR = 0.18
+
+fn shown(run: Run, data: Bytes) Run do
+  look = run.look
+  glyphs = fonts.glyphs(look.font, data)
+  text, pieces = lists.reduce(glyphs, (run.text, run.pieces), (so_far, glyph) -> do
+    text, pieces = so_far
+    whole = combined(text, look.page)
+    # The size as it is seen, however it comes about.
+    size = math.abs(look.size) * math.sqrt(whole.c * whole.c + whole.d * whole.d)
+    x, y = (whole.e + look.rise * whole.c, whole.f + look.rise * whole.d)
+    wide = glyph.width * look.size * look.stretch
+    more = (look.spacing + if glyph.code == 32 and glyph.size == 1 do look.gap else 0.0 end) * look.stretch
+    to_x, to_y = (x + wide * whole.a, y + wide * whole.b)
+    pieces = added(pieces, Piece(text: glyph.text, x:, y:, to_x:, to_y:, size:, font: look.font.name))
+    (combined(grid(1.0, 0.0, 0.0, 1.0, wide + more, 0.0), text), pieces)
+  end)
+  run with (text:, pieces:)
+end
+
+fn added(pieces: List[Piece], one: Piece) List[Piece] do
+  count = lists.length(pieces)
+  if one.text == "" do return pieces end
+  if strings.trim(one.text) == "" do
+    # A space ends what is before it.
+    return if count == 0 do pieces else lists.put(pieces, count - 1, pieces[count - 1] with (is_open: false)) end
+  end
+  if one.size <= 0.0 or one.size - one.size != 0.0 or one.x - one.x != 0.0 or one.y - one.y != 0.0 do return pieces end
+  if count > 0 do
+    last = pieces[count - 1]
+    size = math.max(last.size, one.size)
+    # In the direction in which the last one goes.
+    long = math.sqrt((last.to_x - last.x) * (last.to_x - last.x) + (last.to_y - last.y) * (last.to_y - last.y))
+    if last.is_open and long > 0.0 and math.abs(last.size - one.size) < size * 0.1 and last.font == one.font do
+      u, v = ((last.to_x - last.x) / long, (last.to_y - last.y) / long)
+      x, y = (one.x - last.to_x, one.y - last.to_y)
+      along, aside = (x * u + y * v, math.abs(y * u - x * v))
+      if along < size * NEAR and along > -size * 0.3 and aside < size * 0.1 do
+        return lists.put(pieces, count - 1, last with (text: last.text + one.text, to_x: one.to_x, to_y: one.to_y))
+      end
+    end
+  end
+  lists.append(pieces, one)
+end

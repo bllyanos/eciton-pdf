@@ -1,0 +1,323 @@
+# Reads the text of PDF files, and where on the page it stands: for bank statements, invoices and everything else that a
+# program has to understand.
+#
+# ```terium
+# #| import files
+# #| import pdf
+# #| fn work() Result[Void, String] do
+# file = pdf.open(files.read_bytes("statement.pdf")?, "the password")?
+# for page in pdf.pages(file)? do
+#   for line in page.lines do
+#     io.print(lists.map(pdf.cells(line), c -> c.text))    # => ["01/12", "Transfer to Ana", "250.00", "1,200.00"]
+#   end
+# end
+# #|   files.write("done", "")
+# #| end
+# ```
+#
+# A PDF does not know what a table is, or even a word. It only says which characters are painted where. So this puts them together:
+# characters that are close to each other are a word, and words at the same height are a line.
+#
+# A page without lines is mostly a scan, which is only a picture. That needs a program that recognizes characters (OCR).
+
+import bytes
+import lists
+import maps
+import math
+import options
+import pdf.document
+import pdf.fonts
+import pdf.painting
+import pdf.syntax
+import results
+import strings
+
+## An open file.
+pub newtype File = Document
+
+pub struct Page do
+  ## The first one is 1.
+  number: Int
+  ## In points, of which 72 are an inch.
+  width: Float
+  height: Float
+  ## From the top to the bottom.
+  lines: List[Line]
+  ## Text that is not horizontal, like a watermark.
+  others: List[Word] = []
+end
+
+pub struct Line do
+  ## The words from left to right.
+  words: List[Word]
+end
+
+## A word, and where it stands: `x` and `y` are its upper left corner, counted in points from the upper left corner of the page.
+pub struct Word do
+  text: String
+  x: Float
+  y: Float
+  width: Float
+  height: Float
+  ## The name of the font, which mostly says if it is bold: `Arial-BoldMT`.
+  font: String = ""
+  ## In degrees, against the clock. 0 is horizontal.
+  angle: Int = 0
+end
+
+# The part of the height that is above the line on which characters stand.
+ABOVE = 0.8
+
+## Opens a file. The error says if it needs a password, and `is_locked` does too.
+pub fn open(data: Bytes) Result[File, String], do: open(data, "")
+
+## Opens a file with a password, that of the user or that of the owner. For a file without one, it does not matter.
+pub fn open(data: Bytes, password: String) Result[File, String], do: results.map(document.open(data, password), d -> File(d))
+
+## Whether a file cannot be opened without a password.
+pub fn is_locked(data: Bytes) Bool, do: document.is_locked(data)
+
+## Returns how many pages there are.
+pub fn count(file: File) Int, do: lists.length(leaves(file.value))
+
+## Reads all pages. It is an `Err` if a part of a page cannot be read, so no text goes missing in silence.
+pub fn pages(file: File) Result[List[Page], String], do: read_from(file.value, leaves(file.value), 0, {}, [])
+
+fn read_from(doc: Document, all: List[Leaf], i: Int, known: Map[Value, Font], done: List[Page]) Result[List[Page], String] do
+  if i == lists.length(all) do return Ok(done) end
+  page, known = read(doc, all[i], i + 1, known)?
+  read_from(doc, all, i + 1, known, lists.append(done, page))
+end
+
+## Reads one page. The first one is 1.
+pub fn page(file: File, number: Int) Result[Page, String] do
+  all = leaves(file.value)
+  match if number < 1 do None else lists.get(all, number - 1) end do
+    Some(leaf) -> results.map(read(file.value, leaf, number, {}), found -> found[0])
+    None -> Err("there is no page #{number}, only 1 to #{lists.length(all)}")
+  end
+end
+
+## Returns what the file says about itself, like `Title`, `Author` or `Producer`. Often it is wrong or missing.
+pub fn info(file: File) Map[String, String] do
+  fields = syntax.as_fields(document.field(file.value, file.value.trailer, "Info"))
+  maps.from(lists.filter_map(maps.keys(fields), name -> match document.field(file.value, fields, name) do
+    syntax.Text(data) -> Some((name, text_of_bytes(data)))
+    _ -> None
+  end))
+end
+
+fn text_of_bytes(data: Bytes) String do
+  if bytes.starts_with(data, b"\xfe\xff") do
+    fonts.utf16(bytes.slice(data, 2, bytes.length(data)))
+  elsif bytes.starts_with(data, b"\xef\xbb\xbf") do
+    results.unwrap_or(strings.from_bytes(bytes.slice(data, 3, bytes.length(data))), "")
+  else
+    syntax.latin(data)
+  end
+end
+
+# ---- what to do with a page
+
+## Returns the text of a page, one line for each line. Where there is a wide gap, there are two spaces.
+pub fn text(page: Page) String, do: lists.map(page.lines, text_of) |> lists.join("\n")
+
+## Returns the text of a line.
+pub fn text_of(line: Line) String, do: lists.map(cells(line), c -> c.text) |> lists.join("  ")
+
+## Joins the words of a line to cells: a gap that is wider than the characters are high begins a new one. So `01/12  Transfer to Ana  250.00`
+## has three.
+pub fn cells(line: Line) List[Word], do: cells(line, 1.0)
+
+## The same with another gap, as a part of the height of the characters.
+pub fn cells(line: Line, gap: Float) List[Word] do
+  none: List[Word] = []
+  lists.reduce(line.words, none, (done, word) -> do
+    match lists.last(done) do
+      Some(last) when word.x - last.x - last.width < gap * math.max(last.height, word.height) -> lists.put(done, lists.length(done) - 1, joined(last, word, " "))
+      _ -> lists.append(done, word)
+    end
+  end)
+end
+
+## Sorts the words of a line into columns. `edges` are the places between them, so there is one column more than edges, and one without words
+## is `""`. A word belongs to the column in which its middle is.
+##
+## ```terium
+## #| import pdf
+## line = pdf.Line(words: [pdf.Word(text: "Tea", x: 20.0, y: 0.0, width: 15.0, height: 9.0), pdf.Word(text: "2.50", x: 220.0, y: 0.0, width: 15.0, height: 9.0)])
+## pdf.columns(line, [100.0, 200.0])  # => ["Tea", "", "2.50"]
+## ```
+pub fn columns(line: Line, edges: List[Float]) List[String] do
+  edges = lists.sort(edges)
+  lists.reduce(line.words, lists.repeat("", lists.length(edges) + 1), (done, word) -> do
+    middle = word.x + word.width / 2.0
+    at = lists.count(edges, e -> e <= middle)
+    lists.put(done, at, if done[at] == "" do word.text else done[at] + " " + word.text end)
+  end)
+end
+
+fn joined(one: Word, other: Word, between: String) Word do
+  y = math.min(one.y, other.y)
+  one with (
+    text: one.text + between + other.text,
+    y:,
+    width: math.max(one.x + one.width, other.x + other.width) - one.x,
+    height: math.max(one.y + one.height, other.y + other.height) - y,
+  )
+end
+
+# ---- the pages of a file
+
+struct Leaf do
+  fields: Map[String, Value]
+end
+
+# What a page does not say itself comes from the branch on which it is.
+INHERITED = ["Resources", "MediaBox", "CropBox", "Rotate"]
+
+fn leaves(doc: Document) List[Leaf] do
+  root = syntax.as_fields(document.field(doc, doc.trailer, "Root"))
+  match maps.get(root, "Pages") do
+    Some(pages) -> leaves_of(doc, pages, {}, 0, [], [])[0]
+    None -> []
+  end
+end
+
+fn leaves_of(doc: Document, value: Value, before: Map[String, Value], depth: Int, seen: List[Value], done: List[Leaf]) (List[Leaf], List[Value]) do
+  # A tree that contains itself would never end.
+  if depth > 50 or lists.contains(seen, value) or lists.length(done) > 100_000 do return (done, seen) end
+  fields = syntax.as_fields(document.load(doc, value))
+  if maps.is_empty(fields) do return (done, seen) end
+  own = maps.merge(before, maps.filter(fields, (name, _) -> lists.contains(INHERITED, name)))
+  if not maps.has_key(fields, "Kids") do return (lists.append(done, Leaf(fields: maps.merge(before, fields))), seen) end
+  lists.reduce(syntax.as_items(document.field(doc, fields, "Kids")), (done, lists.append(seen, value)), (so_far, kid) -> leaves_of(doc, kid, own, depth + 1, so_far[1], so_far[0]))
+end
+
+fn read(doc: Document, leaf: Leaf, number: Int, known: Map[Value, Font]) Result[(Page, Map[Value, Font]), String] do
+  fields = leaf.fields
+  parts = match document.field(doc, fields, "Contents") do
+    syntax.Items(items) -> lists.map(items, i -> document.load(doc, i))
+    syntax.Null -> []
+    other -> [other]
+  end
+  # A command can begin in one part and end in the next.
+  data = lists.map(lists.filter(parts, p -> p != syntax.Null), p -> document.unpacked(doc, p)) |> results.all |> results.map_err(why -> "page #{number}: #{why}")
+  data = lists.flat_map(data?, d -> [d, b"\n"]) |> bytes.join
+  resources = syntax.as_fields(document.field(doc, fields, "Resources"))
+  pieces, known = results.map_err(painting.paint(doc, data, resources, known), why -> "page #{number}: #{why}")?
+  above, known = above(doc, syntax.as_items(document.field(doc, fields, "Annots")), 0, known, []) |> results.map_err(why -> "page #{number}: #{why}")?
+  pieces = pieces + above
+  box = box_of(doc, fields)
+  turn = math.mod(options.unwrap_or(syntax.as_int(document.field(doc, fields, "Rotate")), 0), 360)
+  is_turned = turn == 90 or turn == 270
+  wide, high = (box[2] - box[0], box[3] - box[1])
+  words = lists.map(pieces, p -> placed(p, box, turn))
+  flat = lists.filter(words, w -> w.word.angle == 0)
+  page = Page(
+    number:,
+    width: if is_turned do high else wide end,
+    height: if is_turned do wide else high end,
+    lines: lines_of(flat),
+    others: lists.filter(words, w -> w.word.angle != 0) |> lists.map(w -> w.word),
+  )
+  Ok((page, known))
+end
+
+# What fields of forms, stamps and notes show on the page.
+fn above(doc: Document, all: List[Value], i: Int, known: Map[Value, Font], done: List[Piece]) Result[(List[Piece], Map[Value, Font]), String] do
+  if i == lists.length(all) do return Ok((done, known)) end
+  fields = syntax.as_fields(document.load(doc, all[i]))
+  flags = options.unwrap_or(syntax.as_int(document.field(doc, fields, "F")), 0)
+  rect = lists.filter_map(syntax.as_items(document.field(doc, fields, "Rect")), v -> syntax.as_float(document.load(doc, v)))
+  look = match document.field(doc, syntax.as_fields(document.field(doc, fields, "AP")), "N") do
+    # A box to check has one for each of its states.
+    syntax.Fields(states) -> options.unwrap_or(options.map(syntax.as_name(document.field(doc, fields, "AS")), name -> document.field(doc, states, name)), syntax.Null)
+    other -> other
+  end
+  is_there = match look do
+    syntax.Stream(_, _) -> true
+    _ -> false
+  end
+  # 2 is hidden, and 32 is not to be shown.
+  is_seen = math.bit_and(flags, 34) == 0 and syntax.as_name(document.field(doc, fields, "Subtype")) != Some("Popup")
+  if not is_there or not is_seen or lists.length(rect) != 4 do return above(doc, all, i + 1, known, done) end
+  rect = [math.min(rect[0], rect[2]), math.min(rect[1], rect[3]), math.max(rect[0], rect[2]), math.max(rect[1], rect[3])]
+  pieces, known = painting.paint_above(doc, look, rect, known)?
+  above(doc, all, i + 1, known, done + pieces)
+end
+
+fn box_of(doc: Document, fields: Map[String, Value]) List[Float] do
+  boxes = lists.filter_map(["CropBox", "MediaBox"], name -> do
+    all = lists.filter_map(syntax.as_items(document.field(doc, fields, name)), v -> syntax.as_float(document.load(doc, v)))
+    if lists.length(all) != 4 do return None end
+    box = [math.min(all[0], all[2]), math.min(all[1], all[3]), math.max(all[0], all[2]), math.max(all[1], all[3])]
+    if box[2] - box[0] < 1.0 or box[3] - box[1] < 1.0 do None else Some(box) end
+  end)
+  options.unwrap_or(lists.first(boxes), [0.0, 0.0, 612.0, 792.0])
+end
+
+# A word that may still go on.
+struct Part do
+  word: Word
+  is_open: Bool
+end
+
+fn placed(piece: Piece, box: List[Float], turn: Int) Part do
+  seen = (x, y) -> match turn do
+    90 -> (y - box[1], x - box[0])
+    180 -> (box[2] - x, y - box[1])
+    270 -> (box[3] - y, box[2] - x)
+    _ -> (x - box[0], box[3] - y)
+  end
+  x, y = seen(piece.x, piece.y)
+  to_x, to_y = seen(piece.to_x, piece.to_y)
+  degrees = math.round(math.atan2(y - to_y, to_x - x) * 180.0 / math.PI)
+  is_flat = math.abs(degrees) <= 2 or x == to_x and y == to_y
+  height = piece.size
+  word = if is_flat do
+    Word(text: piece.text, x:, y: y - height * ABOVE, width: to_x - x, height:, font: piece.font)
+  else
+    Word(text: piece.text, x: math.min(x, to_x), y: math.min(y, to_y), width: math.abs(to_x - x), height: math.abs(to_y - y), font: piece.font, angle: math.mod(degrees, 360))
+  end
+  Part(word:, is_open: piece.is_open)
+end
+
+fn base(part: Part) Float, do: part.word.y + part.word.height * ABOVE
+
+fn lines_of(parts: List[Part]) List[Line] do
+  sorted = lists.sort_by(parts, base)
+  none: List[List[Part]] = []
+  groups = lists.reduce(sorted, none, (groups, part) -> do
+    match lists.last(groups) do
+      # The first one of a line decides, so a line cannot slide down slowly.
+      Some(group) when base(part) - base(group[0]) < 0.35 * math.min(part.word.height, group[0].word.height) -> lists.put(groups, lists.length(groups) - 1, lists.append(group, part))
+      _ -> lists.append(groups, [part])
+    end
+  end)
+  lists.map(groups, group -> Line(words: words_of(lists.sort_by(group, p -> p.word.x))))
+end
+
+fn words_of(parts: List[Part]) List[Word] do
+  none: List[Part] = []
+  done = lists.reduce(parts, none, (done, part) -> do
+    word = part.word
+    # The same text a second time in nearly the same place makes it look bold.
+    # Narrow letters like the two in `ll` are close to each other as well, but not that close.
+    near = math.min(0.3 * word.height, 0.5 * word.width)
+    is_double = lists.any(lists.drop(done, lists.length(done) - 3), p -> p.word.text == word.text and math.abs(p.word.x - word.x) < near)
+    if is_double do return done end
+    match lists.last(done) do
+      Some(last) -> do
+        gap = word.x - last.word.x - last.word.width
+        size = math.max(word.height, last.word.height)
+        if last.is_open and gap < size * painting.NEAR and gap > -size * 0.3 do
+          return lists.put(done, lists.length(done) - 1, Part(word: joined(last.word, word, ""), is_open: part.is_open))
+        end
+        lists.append(done, part)
+      end
+      None -> [part]
+    end
+  end)
+  lists.map(done, p -> p.word)
+end

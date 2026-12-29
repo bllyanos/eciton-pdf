@@ -1,0 +1,332 @@
+# The values of which a PDF consists, and how they are written: numbers, texts, names, lists and dictionaries.
+
+import bytes
+import lists
+import maps
+import math
+import options
+import strings
+
+pub type Value =
+  | Null
+  | Flag(value: Bool)
+  | Whole(value: Int)
+  | Real(value: Float)
+  | Text(data: Bytes)
+  | Name(name: String)
+  | Items(items: List[Value])
+  | Fields(fields: Map[String, Value])
+  | Stream(fields: Map[String, Value], data: Bytes)
+  | Ref(number: Int)
+  ## Anything else, like `obj`, or a command of a page.
+  | Word(word: String)
+  | End
+
+# Nobody nests deeper.
+DEEPEST = 60
+
+## The byte at a position, or -1 behind the end.
+pub fn at(data: Bytes, i: Int) Int do
+  match bytes.at(data, i) do
+    Some(b) -> math.to_int(b)
+    None -> -1
+  end
+end
+
+pub fn is_space(b: Int) Bool, do: b == 32 or b == 10 or b == 13 or b == 9 or b == 0 or b == 12
+
+pub fn is_digit(b: Int) Bool, do: b >= 48 and b <= 57
+
+# ( ) < > [ ] { } / %
+fn is_mark(b: Int) Bool, do: b == 40 or b == 41 or b == 60 or b == 62 or b == 91 or b == 93 or b == 123 or b == 125 or b == 47 or b == 37
+
+## Skips spaces and comments.
+pub fn past_space(data: Bytes, i: Int) Int do
+  b = at(data, i)
+  if is_space(b) do
+    past_space(data, i + 1)
+  elsif b == 37 do
+    past_space(data, line_end(data, i))
+  else
+    i
+  end
+end
+
+fn line_end(data: Bytes, i: Int) Int do
+  b = at(data, i)
+  if b == -1 or b == 10 or b == 13 do i else line_end(data, i + 1) end
+end
+
+## Reads the next value, and returns what is behind it.
+pub fn read(data: Bytes, from: Int) (Value, Int), do: read_in(data, from, 0)
+
+fn read_in(data: Bytes, from: Int, depth: Int) (Value, Int) do
+  i = past_space(data, from)
+  b = at(data, i)
+  match b do
+    -1 -> (End, i)
+    # /
+    47 -> do
+      behind = word_end(data, i + 1)
+      (Name(name: name(bytes.slice(data, i + 1, behind))), behind)
+    end
+    # (
+    40 -> literal(data, i + 1, 0, [])
+    # <
+    60 -> if at(data, i + 1) == 60 do fields(data, i + 2, depth + 1, {}) else hexadecimal(data, i + 1) end
+    # [
+    91 -> items(data, i + 1, depth + 1, [])
+    # >
+    62 -> if at(data, i + 1) == 62 do (Word(word: ">>"), i + 2) else (Word(word: ">"), i + 1) end
+    93 -> (Word(word: "]"), i + 1)
+    41 -> (Word(word: ")"), i + 1)
+    123 -> (Word(word: "{"), i + 1)
+    125 -> (Word(word: "}"), i + 1)
+    _ -> do
+      if is_digit(b) or b == 43 or b == 45 or b == 46 do
+        number(data, i)
+      else
+        behind = word_end(data, i)
+        word = latin(bytes.slice(data, i, behind))
+        (match word do
+          "true" -> Flag(value: true)
+          "false" -> Flag(value: false)
+          "null" -> Null
+          _ -> Word(word:)
+        end, behind)
+      end
+    end
+  end
+end
+
+fn word_end(data: Bytes, i: Int) Int do
+  b = at(data, i)
+  if b == -1 or is_space(b) or is_mark(b) do i else word_end(data, i + 1) end
+end
+
+## Bytes as characters of the same number.
+pub fn latin(data: Bytes) String do
+  options.unwrap_or(strings.from_code_points(lists.map(bytes.to_list(data), b -> math.to_int(b))), "")
+end
+
+fn name(data: Bytes) String do
+  if bytes.find(data, b"#") == None do
+    latin(data)
+  else
+    latin(bytes.from_list(name_from(data, 0, [])))
+  end
+end
+
+fn name_from(data: Bytes, i: Int, done: List[U8]) List[U8] do
+  match bytes.at(data, i) do
+    None -> done
+    Some(b) -> do
+      high, low = (digit(at(data, i + 1)), digit(at(data, i + 2)))
+      if b == 35 and high >= 0 and low >= 0 do
+        name_from(data, i + 3, lists.append(done, U8(high * 16 + low)))
+      else
+        name_from(data, i + 1, lists.append(done, U8(b)))
+      end
+    end
+  end
+end
+
+## What a hexadecimal digit stands for, or -1.
+pub fn digit(b: Int) Int do
+  if is_digit(b) do b - 48 elsif b >= 97 and b <= 102 do b - 87 elsif b >= 65 and b <= 70 do b - 55 else -1 end
+end
+
+# As others do, `--5` is -5, and `5-3` is 5.
+fn number(data: Bytes, i: Int) (Value, Int) do
+  start = past_signs(data, i)
+  is_less = at(data, i) == 45
+  behind, whole = digits(data, start, 0)
+  if at(data, behind) != 46 do
+    behind = if behind == start do math.max(i + 1, word_end(data, i)) else behind end
+    n = if is_less do -whole else whole end
+    # `12 0 R` is a reference.
+    if not is_less do
+      match generation(data, behind) do
+        Some(end_at) when behind > start -> return (Ref(number: whole), end_at)
+        _ -> return (Whole(value: n), rest_of_number(data, behind))
+      end
+    end
+    return (Whole(value: n), rest_of_number(data, behind))
+  end
+  end_at, fraction = digits(data, behind + 1, 0)
+  # More digits than a Float can hold do not matter.
+  size = math.min(end_at - behind - 1, 15)
+  value = math.to_float(whole) + math.to_float(fraction) / math.pow(10.0, math.to_float(size))
+  (Real(value: if is_less do -value else value end), rest_of_number(data, end_at))
+end
+
+fn rest_of_number(data: Bytes, i: Int) Int do
+  b = at(data, i)
+  if is_digit(b) or b == 45 or b == 46 do rest_of_number(data, i + 1) else i end
+end
+
+fn past_signs(data: Bytes, i: Int) Int do
+  b = at(data, i)
+  if b == 43 or b == 45 do past_signs(data, i + 1) else i end
+end
+
+# At most 15 digits count.
+fn digits(data: Bytes, from: Int, sum: Int) (Int, Int), do: digits_from(data, from, sum, 0)
+
+fn digits_from(data: Bytes, i: Int, sum: Int, count: Int) (Int, Int) do
+  b = at(data, i)
+  if not is_digit(b) do (i, sum) else digits_from(data, i + 1, if count < 15 do sum * 10 + b - 48 else sum end, count + 1) end
+end
+
+fn generation(data: Bytes, from: Int) Option[Int] do
+  if not is_space(at(data, from)) do return None end
+  i = past_space(data, from)
+  behind, _ = digits(data, i, 0)
+  if behind == i or not is_space(at(data, behind)) do return None end
+  r = past_space(data, behind)
+  following = at(data, r + 1)
+  if at(data, r) == 82 and (following == -1 or is_space(following) or is_mark(following)) do Some(r + 1) else None end
+end
+
+fn items(data: Bytes, i: Int, depth: Int, done: List[Value]) (Value, Int) do
+  if depth > DEEPEST do return (Null, bytes.length(data)) end
+  value, behind = read_in(data, i, depth)
+  match value do
+    End -> (Items(items: done), behind)
+    Word("]") -> (Items(items: done), behind)
+    # The list has no end.
+    Word(">>") -> (Items(items: done), behind - 2)
+    Word("endobj") -> (Items(items: done), behind)
+    _ -> items(data, behind, depth, lists.append(done, value))
+  end
+end
+
+fn fields(data: Bytes, i: Int, depth: Int, done: Map[String, Value]) (Value, Int) do
+  if depth > DEEPEST do return (Null, bytes.length(data)) end
+  key, behind = read_in(data, i, depth)
+  match key do
+    End -> (Fields(fields: done), behind)
+    Word(">>") -> (Fields(fields: done), behind)
+    Word("endobj") -> (Fields(fields: done), behind)
+    Word("stream") -> (Fields(fields: done), behind - 6)
+    Name(name) -> do
+      value, after = read_in(data, behind, depth)
+      match value do
+        Word(">>") -> (Fields(fields: done), after)
+        End -> (Fields(fields: done), after)
+        _ -> fields(data, after, depth, maps.put(done, name, value))
+      end
+    end
+    # Something that does not belong here.
+    _ -> fields(data, behind, depth, done)
+  end
+end
+
+fn hexadecimal(data: Bytes, i: Int) (Value, Int), do: hexadecimal_from(data, i, -1, [])
+
+fn hexadecimal_from(data: Bytes, i: Int, high: Int, done: List[U8]) (Value, Int) do
+  b = at(data, i)
+  if b == 62 or b == -1 do
+    done = if high >= 0 do lists.append(done, U8(high * 16)) else done end
+    return (Text(data: bytes.from_list(done)), i + 1)
+  end
+  n = digit(b)
+  if n < 0 do
+    hexadecimal_from(data, i + 1, high, done)
+  elsif high < 0 do
+    hexadecimal_from(data, i + 1, n, done)
+  else
+    hexadecimal_from(data, i + 1, -1, lists.append(done, U8(high * 16 + n)))
+  end
+end
+
+fn literal(data: Bytes, i: Int, depth: Int, done: List[U8]) (Value, Int) do
+  b = at(data, i)
+  match b do
+    -1 -> (Text(data: bytes.from_list(done)), i)
+    40 -> literal(data, i + 1, depth + 1, lists.append(done, U8(40)))
+    41 -> if depth == 0 do (Text(data: bytes.from_list(done)), i + 1) else literal(data, i + 1, depth - 1, lists.append(done, U8(41))) end
+    # Every line break is a \n.
+    13 -> literal(data, if at(data, i + 1) == 10 do i + 2 else i + 1 end, depth, lists.append(done, U8(10)))
+    92 -> do
+      following = at(data, i + 1)
+      match following do
+        110 -> literal(data, i + 2, depth, lists.append(done, U8(10)))
+        114 -> literal(data, i + 2, depth, lists.append(done, U8(13)))
+        116 -> literal(data, i + 2, depth, lists.append(done, U8(9)))
+        98 -> literal(data, i + 2, depth, lists.append(done, U8(8)))
+        102 -> literal(data, i + 2, depth, lists.append(done, U8(12)))
+        # The line goes on.
+        10 -> literal(data, i + 2, depth, done)
+        13 -> literal(data, if at(data, i + 2) == 10 do i + 3 else i + 2 end, depth, done)
+        -1 -> literal(data, i + 1, depth, done)
+        _ -> do
+          if following >= 48 and following <= 55 do
+            behind, sum = octal(data, i + 1, 0, 0)
+            literal(data, behind, depth, lists.append(done, U8(sum % 256)))
+          else
+            literal(data, i + 2, depth, lists.append(done, U8(following)))
+          end
+        end
+      end
+    end
+    _ -> literal(data, i + 1, depth, lists.append(done, U8(b)))
+  end
+end
+
+fn octal(data: Bytes, i: Int, sum: Int, count: Int) (Int, Int) do
+  b = at(data, i)
+  if count == 3 or b < 48 or b > 55 do (i, sum) else octal(data, i + 1, sum * 8 + b - 48, count + 1) end
+end
+
+## Where `part` is, from a position on.
+pub fn find(data: Bytes, part: Bytes, from: Int) Option[Int] do
+  options.map(bytes.find(bytes.slice(data, from, bytes.length(data)), part), i -> i + from)
+end
+
+# ---- what a value is, if it is of the right kind
+
+pub fn as_int(value: Value) Option[Int] do
+  match value do
+    Whole(n) -> Some(n)
+    Real(x) -> Some(math.to_int(x))
+    _ -> None
+  end
+end
+
+pub fn as_float(value: Value) Option[Float] do
+  match value do
+    Whole(n) -> Some(math.to_float(n))
+    Real(x) -> Some(x)
+    _ -> None
+  end
+end
+
+pub fn as_name(value: Value) Option[String] do
+  match value do
+    Name(name) -> Some(name)
+    _ -> None
+  end
+end
+
+pub fn as_items(value: Value) List[Value] do
+  match value do
+    Items(items) -> items
+    _ -> []
+  end
+end
+
+pub fn as_fields(value: Value) Map[String, Value] do
+  match value do
+    Fields(fields) -> fields
+    Stream(fields, _) -> fields
+    _ -> {}
+  end
+end
+
+pub fn as_bytes(value: Value) Bytes do
+  match value do
+    Text(data) -> data
+    _ -> b""
+  end
+end

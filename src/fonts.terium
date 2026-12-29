@@ -1,0 +1,416 @@
+# From the bytes of a text to its characters and their widths. A font can say it in many ways, and often only in some of them.
+
+import assets
+import bytes
+import lists
+import maps
+import math
+import options
+import pdf.document
+import pdf.embedded
+import pdf.syntax
+import regex
+import results
+import strings
+
+pub struct Font do
+  name: String
+  ## Two bytes for each character, mostly.
+  is_wide: Bool
+  ## The characters by their code.
+  texts: Map[Int, String] = {}
+  ## How many bytes a code has, by its first byte. None is the normal number.
+  sizes: List[Range] = []
+  ## In parts of the size of the font.
+  widths: Map[Int, Float] = {}
+  width: Float = 0.5
+  ## How a code becomes the number that `widths` knows, for fonts with their own table.
+  numbers: Option[Map[Int, Int]] = None
+  is_unicode: Bool = false
+end
+
+## Codes from `low` to `high` have `size` bytes.
+pub struct Range do
+  size: Int
+  low: Int
+  high: Int
+end
+
+## One character of a text.
+pub struct Glyph do
+  code: Int
+  size: Int
+  text: String
+  width: Float
+end
+
+GLYPHS = assets.text("data/glyphs.txt")
+WIDTHS = assets.text("data/widths.txt")
+ENCODINGS = lists.map(strings.lines(assets.text("data/encodings.txt")), line -> lists.map(strings.split(line, ","), n -> options.unwrap_or(strings.parse_int(n), 0)))
+
+## What is used if a font is missing.
+pub fn unknown() Font, do: Font(name: "", is_wide: false, texts: encoding(ENCODINGS[1]))
+
+fn encoding(numbers: List[Int]) Map[Int, String] do
+  maps.from(lists.filter_map(lists.enumerate(numbers), (code, n) -> if n == 0 do None else options.map(strings.from_code_points([n]), t -> (code, t)) end))
+end
+
+pub fn read(file: Document, value: Value) Font do
+  fields = syntax.as_fields(value)
+  get = name -> document.field(file, fields, name)
+  name = options.unwrap_or(syntax.as_name(get("BaseFont")), "")
+  # `ABCDEF+` says that only a part of the font is there.
+  name = if strings.slice(name, 6, 7) == "+" do strings.slice(name, 7, strings.length(name)) else name end
+  map = match get("ToUnicode") do
+    syntax.Stream(more, data) -> options.unwrap_or(options.map(results.ok(document.unpacked(file, syntax.Stream(fields: more, data:))), d -> code_map(d)), CodeMap())
+    _ -> CodeMap()
+  end
+  # `Identity-H` instead of a table says that the codes are Unicode.
+  is_unicode = strings.starts_with(options.unwrap_or(syntax.as_name(get("ToUnicode")), ""), "Identity")
+  if syntax.as_name(get("Subtype")) == Some("Type0") do wide(file, fields, name, map, is_unicode) else simple(file, fields, name, map) end
+end
+
+fn simple(file: Document, fields: Map[String, Value], name: String, map: CodeMap) Font do
+  get = field -> document.field(file, fields, field)
+  about = syntax.as_fields(get("FontDescriptor"))
+  how = get("Encoding")
+  base = match how do
+    syntax.Name(name) -> name
+    _ -> options.unwrap_or(syntax.as_name(document.field(file, syntax.as_fields(how), "BaseEncoding")), "")
+  end
+  texts = match base do
+    "WinAnsiEncoding" -> encoding(ENCODINGS[1])
+    "MacRomanEncoding" -> encoding(ENCODINGS[2])
+    "StandardEncoding" -> encoding(ENCODINGS[0])
+    _ -> do
+      own = match document.field(file, about, "FontFile") do
+        syntax.Stream(more, data) -> options.unwrap_or(options.map(results.ok(document.unpacked(file, syntax.Stream(fields: more, data:))), d -> type1(d)), {})
+        _ -> {}
+      end
+      is_true_type = syntax.as_name(get("Subtype")) == Some("TrueType")
+      own = if maps.is_empty(own) and maps.is_empty(map.texts) do codes_inside(file, about) else own end
+      maps.merge(encoding(ENCODINGS[if is_true_type do 1 else 0 end]), own)
+    end
+  end
+  changes = syntax.as_items(document.field(file, syntax.as_fields(how), "Differences"))
+  texts, _ = lists.reduce(changes, (texts, 0), (so_far, change) -> do
+    texts, code = so_far
+    match document.load(file, change) do
+      syntax.Name(name) -> do
+        texts = match glyph(name) do
+          Some(text) -> maps.put(texts, code, text)
+          # `a65` or `C41` for the code 65 says that the code is the character. Others like `g12` say nothing.
+          None -> if is_code(name, code) do texts else maps.remove(texts, code) end
+        end
+        (texts, code + 1)
+      end
+      other -> (texts, options.unwrap_or(syntax.as_int(other), code))
+    end
+  end)
+  first = options.unwrap_or(syntax.as_int(get("FirstChar")), 0)
+  given = syntax.as_items(get("Widths"))
+  scale = if syntax.as_name(get("Subtype")) == Some("Type3") do
+    # These have their own unit.
+    matrix = syntax.as_items(get("FontMatrix"))
+    math.abs(options.unwrap_or(options.then(lists.first(matrix), syntax.as_float), 0.001))
+  else
+    0.001
+  end
+  widths = if given == [] do
+    standard(name, texts)
+  else
+    maps.from(lists.filter_map(lists.enumerate(given), (i, w) -> options.map(syntax.as_float(document.load(file, w)), w -> (first + i, w * scale))))
+  end
+  missing = options.unwrap_or(syntax.as_float(document.field(file, about, "MissingWidth")), 0.0) * 0.001
+  width = if given != [] do missing elsif strings.contains(name, "Courier") do 0.6 else 0.5 end
+  Font(name:, is_wide: false, texts: maps.merge(texts, map.texts), widths:, width:)
+end
+
+fn is_code(name: String, code: Int) Bool do
+  if not regex.contains(name, "^[A-Za-z]{1,2}[0-9a-fA-F]+$") or code < 32 do return false end
+  digits = [strings.slice(name, 1, 9), strings.slice(name, 2, 10)]
+  lists.any(digits, d -> strings.parse_int(d) == Some(code) or strings.parse_int(d, 16) == Some(code))
+end
+
+fn inside(file: Document, about: Map[String, Value]) Inside do
+  found = lists.filter_map(["FontFile2", "FontFile3"], name -> match document.field(file, about, name) do
+    syntax.Stream(more, data) -> results.ok(document.unpacked(file, syntax.Stream(fields: more, data:)))
+    _ -> None
+  end)
+  options.unwrap_or(options.map(lists.first(found), embedded.read), embedded.Inside())
+end
+
+fn meaning(known: Known) Option[String] do
+  match known do
+    embedded.Code(n) -> if is_character(n) do strings.from_code_points([n]) else None end
+    embedded.Called(name) -> glyph(name)
+  end
+end
+
+# Neither a control character nor one from the area where every font has its own.
+fn is_character(n: Int) Bool, do: n >= 32 and (n < 57_344 or n > 63_743) and n != 65_535 and n != 65_534
+
+fn codes_inside(file: Document, about: Map[String, Value]) Map[Int, String] do
+  found = inside(file, about)
+  maps.from(lists.filter_map(maps.entries(found.codes), (code, glyph) -> do
+    text = meaning(maps.get(found.glyphs, glyph)?)?
+    Some((code, text))
+  end))
+end
+
+# The widths of the fonts that every reader has to know.
+fn standard(name: String, texts: Map[Int, String]) Map[Int, Float] do
+  low = strings.lower(name)
+  if strings.contains(low, "courier") do return {} end
+  is_bold = strings.contains(low, "bold")
+  is_italic = strings.contains(low, "italic") or strings.contains(low, "oblique")
+  known = if strings.contains(low, "times") or strings.contains(low, "serif") and not strings.contains(low, "sans") do
+    "Times-" + (if is_bold and is_italic do "BoldItalic" elsif is_bold do "Bold" elsif is_italic do "Italic" else "Roman" end)
+  elsif is_bold do
+    "Helvetica-Bold"
+  else
+    "Helvetica"
+  end
+  _, found = options.unwrap(strings.split_once(WIDTHS, "\n#{known}="))
+  line, _ = options.unwrap(strings.split_once(found, "\n"))
+  by_text = maps.from(lists.filter_map(strings.split(line, ","), p -> do
+    code, width = strings.split_once(p, ":")?
+    Some((strings.from_code_points([strings.parse_int(code)?])?, math.to_float(strings.parse_int(width)?) * 0.001))
+  end))
+  maps.from(lists.filter_map(maps.entries(texts), (code, text) -> options.map(maps.get(by_text, text), w -> (code, w))))
+end
+
+## The characters for the name of a glyph, like `eacute`, `uni00E9` or `f_i`.
+pub fn glyph(name: String) Option[String] do
+  name = match strings.split_once(name, ".") do
+    Some((start, _)) when start != "" -> start
+    _ -> name
+  end
+  if strings.contains(name, "_") do
+    parts = lists.map(strings.split(name, "_"), glyph) |> options.all
+    return options.map(parts, p -> lists.join(p, ""))
+  end
+  match strings.split_once(GLYPHS, "\n#{name}=") do
+    Some((_, found)) when name != "" -> do
+      line, _ = strings.split_once(found, "\n")?
+      strings.from_code_points(lists.filter_map(strings.split(line, ","), strings.parse_int))
+    end
+    _ -> do
+      digits = if strings.starts_with(name, "uni") do strings.slice(name, 3, 7) elsif strings.starts_with(name, "u") do strings.slice(name, 1, 7) else "" end
+      if strings.length(digits) < 4 do return None end
+      strings.from_code_points([strings.parse_int(digits, 16)?])
+    end
+  end
+end
+
+# The start of a Type 1 font is a text with lines like `dup 65 /A put`.
+fn type1(data: Bytes) Map[Int, String] do
+  match (bytes.find(data, b"/Encoding"), bytes.find(data, b"eexec")) do
+    (Some(from), Some(to)) when from < to -> type1_from(bytes.slice(data, from, to), 9, {})
+    _ -> {}
+  end
+end
+
+fn type1_from(data: Bytes, at: Int, done: Map[Int, String]) Map[Int, String] do
+  value, behind = syntax.read(data, at)
+  match value do
+    syntax.End -> done
+    syntax.Word("dup") -> do
+      code, behind = syntax.read(data, behind)
+      name, behind = syntax.read(data, behind)
+      match (code, name) do
+        (syntax.Whole(code), syntax.Name(name)) -> type1_from(data, behind, options.unwrap_or(options.map(glyph(name), t -> maps.put(done, code, t)), done))
+        _ -> type1_from(data, behind, done)
+      end
+    end
+    syntax.Word("def") when not maps.is_empty(done) -> done
+    _ -> type1_from(data, behind, done)
+  end
+end
+
+fn wide(file: Document, fields: Map[String, Value], name: String, map: CodeMap, is_unicode: Bool) Font do
+  inner = match lists.first(syntax.as_items(document.field(file, fields, "DescendantFonts"))) do
+    Some(value) -> syntax.as_fields(document.load(file, value))
+    None -> {}
+  end
+  how = document.field(file, fields, "Encoding")
+  kind = options.unwrap_or(syntax.as_name(how), "")
+  own = match how do
+    syntax.Stream(more, data) -> options.map(results.ok(document.unpacked(file, syntax.Stream(fields: more, data:))), d -> code_map(d))
+    _ -> None
+  end
+  width = options.unwrap_or(syntax.as_float(document.field(file, inner, "DW")), 1000.0) * 0.001
+  given = lists.map(syntax.as_items(document.field(file, inner, "W")), w -> document.load(file, w))
+  sizes = match own do
+    Some(own) -> own.sizes
+    None -> []
+  end
+  # Without a table, the font file can still know what its glyphs are. The codes are mostly their numbers.
+  widths = wide_widths(file, given, 0, {})
+  # A table can also have too few of them.
+  is_complete = not maps.is_empty(map.texts) and lists.all(maps.keys(widths), code -> maps.has_key(map.texts, code))
+  texts = if is_complete or is_unicode or not strings.starts_with(kind, "Identity") do
+    map.texts
+  else
+    found = inside(file, syntax.as_fields(document.field(file, inner, "FontDescriptor")))
+    glyphs = maps.from(lists.filter_map(maps.entries(found.glyphs), (n, known) -> options.map(meaning(known), t -> (n, t))))
+    found = match document.field(file, inner, "CIDToGIDMap") do
+      syntax.Stream(more, data) -> do
+        table = results.unwrap_or(document.unpacked(file, syntax.Stream(fields: more, data:)), b"")
+        maps.from(lists.filter_map(0..(bytes.length(table) / 2 - 1), code -> options.map(maps.get(glyphs, big(bytes.slice(table, 2 * code, 2 * code + 2))), t -> (code, t))))
+      end
+      _ -> glyphs
+    end
+    maps.merge(found, map.texts)
+  end
+  Font(
+    name:,
+    is_wide: true,
+    texts:,
+    sizes:,
+    widths:,
+    width:,
+    numbers: options.map(own, o -> o.numbers),
+    # The names of some tables say that the codes are Unicode already.
+    is_unicode: is_unicode or strings.contains(kind, "UCS2") or strings.contains(kind, "UTF16"),
+  )
+end
+
+# `[1 [500 600] 7 9 550]`: a number with a list, or two with one width for all in between.
+fn wide_widths(file: Document, given: List[Value], i: Int, done: Map[Int, Float]) Map[Int, Float] do
+  match (lists.get(given, i), lists.get(given, i + 1)) do
+    (Some(from), Some(syntax.Items(all))) -> do
+      from = options.unwrap_or(syntax.as_int(from), 0)
+      done = lists.reduce(lists.enumerate(all), done, (done, pair) -> do
+        at, value = pair
+        match syntax.as_float(document.load(file, value)) do
+          Some(w) -> maps.put(done, from + at, w * 0.001)
+          None -> done
+        end
+      end)
+      wide_widths(file, given, i + 2, done)
+    end
+    (Some(from), Some(to)) -> do
+      from, to = (options.unwrap_or(syntax.as_int(from), 0), options.unwrap_or(syntax.as_int(to), 0))
+      match options.then(lists.get(given, i + 2), syntax.as_float) do
+        Some(w) when to >= from and to < 65_536 and from >= 0 -> wide_widths(file, given, i + 3, lists.reduce(from..to, done, (done, n) -> maps.put(done, n, w * 0.001)))
+        _ -> done
+      end
+    end
+    _ -> done
+  end
+end
+
+# ---- tables from codes to characters
+
+struct CodeMap do
+  texts: Map[Int, String] = {}
+  numbers: Map[Int, Int] = {}
+  sizes: List[Range] = []
+end
+
+# So many entries fit for all codes of two bytes, and some more.
+MOST = 200_000
+
+fn code_map(data: Bytes) CodeMap do
+  map = code_map_from(data, 0, [], CodeMap())
+  # Some tables have entries that are no characters.
+  map with (texts: maps.filter(map.texts, (_, text) -> text != "" and text != "\u{ffff}" and text != "\u{fffe}"))
+end
+
+fn code_map_from(data: Bytes, at: Int, before: List[Value], map: CodeMap) CodeMap do
+  value, behind = syntax.read(data, at)
+  match value do
+    syntax.End -> map
+    syntax.Word(word) -> do
+      if maps.length(map.texts) + maps.length(map.numbers) > MOST do return map end
+      map = match word do
+        "endcodespacerange" -> map with (sizes: map.sizes + (lists.filter_map(lists.chunk(before, 2), pair -> match pair do
+          [syntax.Text(low), syntax.Text(high)] -> Some(Range(size: bytes.length(low), low: big(low), high: big(high)))
+          _ -> None
+        end)))
+        "endbfchar" -> map with (texts: lists.reduce(lists.chunk(before, 2), map.texts, (texts, pair) -> match pair do
+          [syntax.Text(code), syntax.Text(text)] -> maps.put(texts, big(code), utf16(text))
+          [syntax.Text(code), syntax.Name(name)] -> maps.put(texts, big(code), options.unwrap_or(glyph(name), ""))
+          _ -> texts
+        end))
+        "endbfrange" -> map with (texts: lists.reduce(lists.chunk(before, 3), map.texts, (texts, three) -> match three do
+          [syntax.Text(low), syntax.Text(high), syntax.Text(text)] -> do
+            low, high = (big(low), big(high))
+            if high < low or high - low > 65_535 do return texts end
+            size = bytes.length(text)
+            start = bytes.slice(text, 0, size - 2)
+            last = big(bytes.slice(text, size - 2, size))
+            lists.reduce(low..high, texts, (texts, n) -> do
+              code = (last + n - low) % 65_536
+              maps.put(texts, n, utf16(start + bytes.from_list([U8(code / 256), U8(code % 256)])))
+            end)
+          end
+          [syntax.Text(low), syntax.Text(_), syntax.Items(all)] -> lists.reduce(lists.enumerate(all), texts, (texts, pair) -> maps.put(texts, big(low) + pair[0], utf16(syntax.as_bytes(pair[1]))))
+          _ -> texts
+        end))
+        "endcidchar" -> map with (numbers: lists.reduce(lists.chunk(before, 2), map.numbers, (numbers, pair) -> match pair do
+          [syntax.Text(code), syntax.Whole(n)] -> maps.put(numbers, big(code), n)
+          _ -> numbers
+        end))
+        "endcidrange" -> map with (numbers: lists.reduce(lists.chunk(before, 3), map.numbers, (numbers, three) -> match three do
+          [syntax.Text(low), syntax.Text(high), syntax.Whole(n)] -> do
+            low, high = (big(low), big(high))
+            if high < low or high - low > 65_535 do numbers else lists.reduce(low..high, numbers, (numbers, code) -> maps.put(numbers, code, n + code - low)) end
+          end
+          _ -> numbers
+        end))
+        _ -> map
+      end
+      code_map_from(data, behind, [], map)
+    end
+    _ -> code_map_from(data, behind, lists.append(before, value), map)
+  end
+end
+
+fn big(data: Bytes) Int, do: lists.reduce(bytes.to_list(bytes.slice(data, 0, 4)), 0, (sum, b) -> sum * 256 + math.to_int(b))
+
+## Text in UTF-16, with the large half first. What makes no sense is left out.
+pub fn utf16(data: Bytes) String, do: utf16_from(data, 0, []) |> strings.from_code_points |> options.unwrap_or("")
+
+fn utf16_from(data: Bytes, i: Int, done: List[Int]) List[Int] do
+  if i + 1 >= bytes.length(data) do
+    # Some tables only have one byte.
+    return if i == 0 and bytes.length(data) == 1 do [syntax.at(data, 0)] else done end
+  end
+  unit = syntax.at(data, i) * 256 + syntax.at(data, i + 1)
+  if unit >= 55_296 and unit < 56_320 and i + 3 < bytes.length(data) do
+    low = syntax.at(data, i + 2) * 256 + syntax.at(data, i + 3)
+    if low >= 56_320 and low < 57_344 do return utf16_from(data, i + 4, lists.append(done, 65_536 + (unit - 55_296) * 1024 + low - 56_320)) end
+  end
+  if unit >= 55_296 and unit < 57_344 or unit == 0 do utf16_from(data, i + 2, done) else utf16_from(data, i + 2, lists.append(done, unit)) end
+end
+
+# ---- reading a text
+
+## The characters of a text in this font.
+pub fn glyphs(font: Font, data: Bytes) List[Glyph], do: glyphs_from(font, data, 0, [])
+
+fn glyphs_from(font: Font, data: Bytes, i: Int, done: List[Glyph]) List[Glyph] do
+  if i >= bytes.length(data) do return done end
+  size = if font.is_wide do size_at(font, data, i) else 1 end
+  code = big(bytes.slice(data, i, i + size))
+  number = match font.numbers do
+    None -> code
+    Some(numbers) -> options.unwrap_or(maps.get(numbers, code), code)
+  end
+  text = match maps.get(font.texts, code) do
+    Some(text) -> text
+    None -> if font.is_unicode do utf16(bytes.slice(data, i, i + size)) elsif size == 1 and (code == 32 or code == 9 or code == 10 or code == 13) do " " else "\u{fffd}" end
+  end
+  glyphs_from(font, data, i + size, lists.append(done, Glyph(code:, size:, text:, width: options.unwrap_or(maps.get(font.widths, number), font.width))))
+end
+
+fn size_at(font: Font, data: Bytes, i: Int) Int do
+  if font.sizes == [] do return 2 end
+  found = lists.find(1..4, n -> do
+    code = big(bytes.slice(data, i, i + n))
+    lists.any(font.sizes, r -> r.size == n and code >= r.low and code <= r.high)
+  end)
+  options.unwrap_or(found, font.sizes[0].size) |> math.max(1)
+end

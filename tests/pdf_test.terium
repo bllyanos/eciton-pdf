@@ -1,0 +1,145 @@
+# The files in `tests/files` are statements of an account that does not exist, from several programs. `tests/make.py` makes them.
+
+import assert
+import bytes
+import files
+import json
+import lists
+import maps
+import math
+import options
+import pdf
+import results
+import strings
+
+fn data(name: String) Bytes, do: results.unwrap(files.read_bytes("tests/files/#{name}.pdf"))
+
+fn opened(name: String, password: String) File, do: results.unwrap(pdf.open(data(name), password))
+
+fn rows() List[List[String]] do
+  all: List[List[String]] = results.unwrap(json.read(results.unwrap(files.read("tests/files/rows.json"))))
+  all
+end
+
+# The lines that begin with a day, in columns.
+fn table(file: File, edges: List[Float]) List[List[String]] do
+  lists.flat_map(results.unwrap(pdf.pages(file)), page -> page.lines) |> lists.map(l -> pdf.columns(l, edges)) |> lists.filter(r -> strings.ends_with(r[0], "/12"))
+end
+
+NARROW = [85.0, 295.0, 385.0, 475.0]
+WIDE = [90.0, 300.0, 380.0, 470.0]
+
+test "statements of several programs" do
+  expected = rows()
+  assert.equal(lists.length(expected), 120)
+  # In `letters`, every letter is painted for itself.
+  for name in ["reportlab", "letters"] do assert.equal(table(opened(name, ""), NARROW), expected) end
+  for name in ["fpdf", "gs"] do assert.equal(table(opened(name, ""), WIDE), expected) end
+end
+
+test "every kind of password" do
+  expected = rows()
+  locked = [("enc40", "hari üser", NARROW), ("enc128", "hari üser", NARROW), ("enc256", "hari üser", NARROW), ("encaes", "010190", WIDE), ("encr5", "010190", WIDE)]
+  for one in locked do
+    name, password, edges = one
+    assert.is_true(pdf.is_locked(data(name)))
+    assert.equal(results.map(pdf.open(data(name)), _ -> 0), Err("this file needs a password"))
+    assert.equal(results.map(pdf.open(data(name), "no"), _ -> 0), Err("the password is wrong"))
+    assert.equal(table(opened(name, password), edges), expected)
+    assert.equal(pdf.count(opened(name, "owner")), 3)
+  end
+  # Encrypted, but anybody can open it.
+  assert.is_true(not pdf.is_locked(data("openenc")))
+  assert.equal(table(opened("openenc", ""), WIDE), expected)
+end
+
+test "lines, cells and what lies across" do
+  file = opened("reportlab", "")
+  assert.equal(pdf.count(file), 3)
+  page = results.unwrap(pdf.page(file, 2))
+  assert.equal((page.number, math.round(page.width), math.round(page.height)), (2, 595, 842))
+  assert.equal(lists.map(page.others, w -> (w.text, w.angle)), [("COPY", 45)])
+  # The names of the columns are painted twice, to look bold.
+  head = page.lines[0]
+  assert.equal(lists.map(head.words, w -> w.text), ["TANGGAL", "KETERANGAN", "DEBET", "KREDIT", "SALDO"])
+  word = head.words[0]
+  assert.equal((math.round(word.x), math.round(word.y), math.round(word.height), word.font), (40, 53, 9, "Helvetica-Bold"))
+  row = rows()[40]
+  assert.equal(lists.map(pdf.cells(page.lines[1]), c -> c.text), lists.filter(row, c -> c != ""))
+  assert.is_true(strings.starts_with(pdf.text(page), "TANGGAL"))
+  assert.equal(pdf.page(file, 4), Err("there is no page 4, only 1 to 3"))
+  assert.equal(pdf.page(file, 0), Err("there is no page 0, only 1 to 3"))
+  assert.is_true(strings.contains(pdf.info(file)["Producer"], "ReportLab"))
+end
+
+# A file of one page. `more` are other objects, from 5 on.
+fn made(content: String, font: String, page: String, more: String) Bytes do
+  strings.bytes("%PDF-1.4\n1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj 2 0 obj <</Kids [3 0 R]/Count 1/MediaBox [0 0 200 100]>> endobj\n" + "3 0 obj <</Type/Page/Parent 2 0 R/Contents 4 0 R/Resources <</Font <</F #{font}>>/XObject <</X 5 0 R>>>> #{page}>> endobj\n" + "4 0 obj <</Length 0>> stream\n#{content}\nendstream endobj\n#{more}")
+end
+
+HELVETICA = "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"
+
+fn painted(content: String) List[String], do: read(made(content, HELVETICA, "", ""))
+
+fn read(data: Bytes) List[String], do: lists.map(results.unwrap(pdf.page(results.unwrap(pdf.open(data)), 1)).lines, pdf.text_of)
+
+test "the commands of a page" do
+  assert.equal(painted("BT /F 10 Tf 10 50 Td (Tea) Tj 0 -12 Td (a \\(b\\) \\101\\\n) Tj ET"), ["Tea", "a (b) A"])
+  # Gaps inside of an array: a small one brings letters closer, and a large one is a space.
+  assert.equal(painted("BT /F 10 Tf 10 50 Td [(T) 80 (ea) -300 (Cup)] TJ ET"), ["Tea Cup"])
+  assert.equal(painted("BT /F 10 Tf 12 TL 10 50 Td (a) Tj T* (b) Tj (c) ' 1 2 (d) \" ET"), ["a", "b", "c", "d"])
+  # The size can come from the font, the text or the page.
+  for content in ["BT /F 10 Tf 10 50 Td (Tea cup) Tj ET", "BT /F 1 Tf 10 0 0 10 10 50 Tm (Tea cup) Tj ET", "q 10 0 0 10 10 50 cm BT /F 1 Tf (Tea cup) Tj ET Q"] do
+    page = results.unwrap(pdf.page(results.unwrap(pdf.open(made(content, HELVETICA, "", ""))), 1))
+    word = page.lines[0].words[1]
+    assert.equal((word.text, math.round(word.x), math.round(word.y), math.round(word.height)), ("cup", 30, 42, 10))
+  end
+  # Letters that are painted for themselves, in any order, and a word that is painted twice to look bold.
+  assert.equal(painted("BT /F 10 Tf 1 0 0 1 14.44 50 Tm (l) Tj 1 0 0 1 10 50 Tm (l) Tj 1 0 0 1 12.22 50 Tm (l) Tj ET"), ["lll"])
+  assert.equal(painted("BT /F 10 Tf 1 0 0 1 10 50 Tm (11.00) Tj 1 0 0 1 10.4 50 Tm (11.00) Tj ET"), ["11.00"])
+  # An image between the commands, whose data looks like one of them.
+  assert.equal(painted("BI /W 1 ID (xx EI) EI\nBT /F 10 Tf 10 50 Td (Tea) Tj ET"), ["Tea"])
+  assert.equal(read(made("q /X Do Q", HELVETICA, "", "5 0 obj <</Subtype/Form/BBox [0 0 9 9]>> stream\nBT /F 10 Tf 10 50 Td (Form) Tj ET /X Do\nendstream endobj")), lists.repeat("Form", 1))
+end
+
+test "turned pages" do
+  content = "BT /F 10 Tf 0 1 -1 0 50 10 Tm (Tea cup) Tj ET"
+  page = results.unwrap(pdf.page(results.unwrap(pdf.open(made(content, HELVETICA, "/Rotate 90", ""))), 1))
+  assert.equal((page.width, page.height, lists.map(page.lines, pdf.text_of)), (100.0, 200.0, ["Tea cup"]))
+  page = results.unwrap(pdf.page(results.unwrap(pdf.open(made(content, HELVETICA, "", ""))), 1))
+  assert.equal((page.lines, lists.map(page.others, w -> (w.text, w.angle))), ([], [("Tea", 90), ("cup", 90)]))
+end
+
+fn field(flags: Int) Bytes, do: made("", HELVETICA, "/Annots [<</Subtype/Widget/F #{flags}/Rect [10 40 110 60]/AP <</N 5 0 R>>>>]", "5 0 obj <</Subtype/Form/BBox [0 0 50 10]/Resources <</Font <</F #{HELVETICA}>>>>>> stream\nBT /F 5 Tf 5 2 Td (Paid) Tj ET\nendstream endobj")
+
+test "fields of forms and notes" do
+  assert.equal(read(field(4)), ["Paid"])
+  assert.equal(read(field(2)), [])
+end
+
+fn text(codes: String, font: String) List[String], do: read(made("BT /F 10 Tf 10 50 Td <#{codes}> Tj ET", font, "", ""))
+
+test "what a font says about its characters" do
+  assert.equal(text("80E9", "<</Subtype/TrueType/BaseFont/A/Encoding/WinAnsiEncoding>>"), ["€é"])
+  assert.equal(text("0102414203", "<</Subtype/Type1/BaseFont/A/Encoding <</Differences [1/eacute/f_i 65/a65/g7 3/uni20AC]>>>>"), ["éfiA\u{fffd}€"])
+  table = "5 0 obj <<>> stream\n1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfchar <0001> <D83DDC4B> endbfchar 1 beginbfrange <0010> <0012> <0041> endbfrange 1 beginbfrange <0020> <0021> [<0061> <00620063>] endbfrange\nendstream endobj"
+  wide = "<</Subtype/Type0/BaseFont/A/Encoding/Identity-H/ToUnicode 5 0 R/DescendantFonts [<</DW 1000/W [16 [500 600]]>>]>>"
+  assert.equal(read(made("BT /F 10 Tf 10 50 Td <0001001000110012002000210099> Tj ET", wide, "", table)), ["👋ABCabc\u{fffd}"])
+end
+
+test "broken files" do
+  assert.equal(results.map(pdf.open(b""), _ -> 0), Err("this is no PDF file"))
+  assert.equal(results.map(pdf.open(b"PK and more"), _ -> 0), Err("this is no PDF file"))
+  assert.is_true(results.is_err(pdf.open(b"%PDF-1.4 and nothing")))
+  whole = data("reportlab")
+  # Without the list of the objects at the end, or with something in front, everything is still found.
+  assert.equal(table(results.unwrap(pdf.open(bytes.slice(whole, 0, options.unwrap(bytes.find_last(whole, b"xref\n0"))))), NARROW), rows())
+  assert.equal(table(results.unwrap(pdf.open(b"some mail\r\n" + whole)), NARROW), rows())
+  # A page of which a part is missing is an error, and not a page with less text.
+  cut = "4 0 obj <</Filter/FlateDecode>> stream\nx\u{1}xxxxxx\nendstream endobj"
+  assert.is_true(strings.starts_with(results.unwrap_err(pdf.pages(results.unwrap(pdf.open(made("", HELVETICA, "", cut))))), "page 1: "))
+  # A stream whose length is the stream itself.
+  assert.equal(read(strings.bytes("%PDF-1.4\n1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj 2 0 obj <</Kids [3 0 R]>> endobj 3 0 obj <</Type/Page/Contents 4 0 R>> endobj 4 0 obj <</Length 4 0 R>> stream\nBT /F 10 Tf 10 50 Td (Tea) Tj ET\nendstream endobj")), ["Tea"])
+  # Pages that contain themselves.
+  assert.equal(pdf.count(results.unwrap(pdf.open(b"%PDF-1.4\n1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj 2 0 obj <</Kids [2 0 R 3 0 R]>> endobj 3 0 obj <</Type/Page>> endobj"))), 1)
+end

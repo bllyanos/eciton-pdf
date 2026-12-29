@@ -1,0 +1,177 @@
+# How the data of a stream is packed. Flate is what nearly all files use.
+
+import bytes
+import lists
+import maps
+import math
+import options
+import pdf.syntax
+import results
+import strings
+
+## Unpacks with one filter. `how` are its settings.
+pub fn unpack(name: String, data: Bytes, how: Map[String, Value], most: Int) Result[Bytes, String] do
+  match name do
+    "FlateDecode" -> results.then(flate(data, most), all -> predicted(all, how))
+    "Fl" -> results.then(flate(data, most), all -> predicted(all, how))
+    "LZWDecode" -> predicted(lzw(data, setting(how, "EarlyChange", 1), most), how)
+    "LZW" -> predicted(lzw(data, setting(how, "EarlyChange", 1), most), how)
+    "ASCIIHexDecode" -> Ok(hexadecimal(data))
+    "AHx" -> Ok(hexadecimal(data))
+    "ASCII85Decode" -> Ok(ascii85(data, 0, [], []))
+    "A85" -> Ok(ascii85(data, 0, [], []))
+    "RunLengthDecode" -> run_length(data, 0, [], 0, most)
+    "RL" -> run_length(data, 0, [], 0, most)
+    "Crypt" -> Ok(data)
+    _ -> Err("data with the filter #{name} has no text")
+  end
+end
+
+fn setting(how: Map[String, Value], name: String, normal: Int) Int, do: options.then(maps.get(how, name), syntax.as_int) |> options.unwrap_or(normal)
+
+fn flate(data: Bytes, most: Int) Result[Bytes, String] do
+  # Line breaks in front are a common mistake.
+  first = syntax.at(data, 0)
+  if first == 10 or first == 13 do return flate(bytes.slice(data, 1, bytes.length(data)), most) end
+  is_zlib = first % 16 == 8 and (first * 256 + syntax.at(data, 1)) % 31 == 0
+  data = if is_zlib do bytes.slice(data, 2, bytes.length(data)) else data end
+  match bytes.inflate(data, most) do
+    Ok(all) -> Ok(all)
+    # Some programs forget to write that it is the end, which is what these two bytes say.
+    Err(why) -> bytes.inflate(data + b"\x03\x00", most) |> results.map_err(_ -> why)
+  end
+end
+
+fn hexadecimal(data: Bytes) Bytes do
+  value, _ = syntax.read(b"<" + data + b">", 0)
+  syntax.as_bytes(value)
+end
+
+fn ascii85(data: Bytes, i: Int, five: List[Int], done: List[Bytes]) Bytes do
+  b = syntax.at(data, i)
+  if b == -1 or b == 126 do
+    count = lists.length(five)
+    if count < 2 do return bytes.join(done) end
+    last = four(five + lists.repeat(84, 5 - count))
+    bytes.join(lists.append(done, bytes.slice(last, 0, count - 1)))
+  elsif b == 122 and five == [] do
+    ascii85(data, i + 1, [], lists.append(done, b"\x00\x00\x00\x00"))
+  elsif b < 33 or b > 117 do
+    ascii85(data, i + 1, five, done)
+  else
+    five = lists.append(five, b - 33)
+    if lists.length(five) == 5 do ascii85(data, i + 1, [], lists.append(done, four(five))) else ascii85(data, i + 1, five, done) end
+  end
+end
+
+fn four(five: List[Int]) Bytes do
+  n = lists.reduce(five, 0, (sum, d) -> sum * 85 + d) % 4_294_967_296
+  bytes.from_list([U8(n / 16_777_216), U8(n / 65_536 % 256), U8(n / 256 % 256), U8(n % 256)])
+end
+
+fn run_length(data: Bytes, i: Int, done: List[Bytes], size: Int, most: Int) Result[Bytes, String] do
+  n = syntax.at(data, i)
+  if size > most do return Err("there are more than #{most} bytes in this data") end
+  if n == -1 or n == 128 do
+    Ok(bytes.join(done))
+  elsif n < 128 do
+    run_length(data, i + n + 2, lists.append(done, bytes.slice(data, i + 1, i + n + 2)), size + n + 1, most)
+  else
+    b = syntax.at(data, i + 1)
+    if b == -1 do return Ok(bytes.join(done)) end
+    run_length(data, i + 2, lists.append(done, bytes.from_list(lists.repeat(U8(b), 257 - n))), size + 257 - n, most)
+  end
+end
+
+struct Lzw do
+  # Of the codes from 258 on.
+  table: List[Bytes] = []
+  last: Bytes = b""
+  width: Int = 9
+  held: Int = 0
+  count: Int = 0
+  size: Int = 0
+end
+
+SINGLE = lists.map(0..255, b -> bytes.from_list([U8(b)]))
+
+fn lzw(data: Bytes, early: Int, most: Int) Bytes, do: bytes.join(lzw_from(data, 0, Lzw(), early, most, []))
+
+fn lzw_from(data: Bytes, i: Int, s: Lzw, early: Int, most: Int, done: List[Bytes]) List[Bytes] do
+  if s.count < s.width do
+    b = syntax.at(data, i)
+    if b == -1 do return done end
+    return lzw_from(data, i + 1, s with (held: s.held * 256 + b, count: s.count + 8), early, most, done)
+  end
+  left = s.count - s.width
+  part = math.shift_left(1, left)
+  code = s.held / part
+  s = s with (held: s.held % part, count: left)
+  if code == 256 do return lzw_from(data, i, s with (table: [], last: b"", width: 9), early, most, done) end
+  known = lists.length(s.table)
+  if code == 257 or s.size > most do return done end
+  found = if code < 256 do
+    SINGLE[code]
+  elsif code - 258 < known do
+    s.table[code - 258]
+  elsif s.last != b"" do
+    s.last + bytes.slice(s.last, 0, 1)
+  else
+    return done
+  end
+  table = if s.last == b"" or known >= 3838 do s.table else lists.append(s.table, s.last + bytes.slice(found, 0, 1)) end
+  after = lists.length(table) + 258 + early
+  width = if after >= 2048 do 12 elsif after >= 1024 do 11 elsif after >= 512 do 10 else 9 end
+  lzw_from(data, i, s with (table:, last: found, width:, size: s.size + bytes.length(found)), early, most, lists.append(done, found))
+end
+
+# Some files only store how a byte differs from the one beside it or above it.
+fn predicted(data: Bytes, how: Map[String, Value]) Result[Bytes, String] do
+  kind = setting(how, "Predictor", 1)
+  if kind < 2 do return Ok(data) end
+  colors, bits, columns = (setting(how, "Colors", 1), setting(how, "BitsPerComponent", 8), setting(how, "Columns", 1))
+  if colors < 1 or bits < 1 or columns < 1 or colors > 64 or bits > 32 or columns > 1_000_000 do return Err("the settings of a predictor make no sense") end
+  step = math.max(1, colors * bits / 8)
+  width = (colors * bits * columns + 7) / 8
+  if kind == 2 do
+    if bits != 8 do return Err("a predictor with #{bits} bits is not supported") end
+    return Ok(bytes.from_list(beside(data, 0, width, step, [])))
+  end
+  Ok(bytes.join(png(data, 0, width, step, lists.repeat(U8(0), width), [])))
+end
+
+fn beside(data: Bytes, i: Int, width: Int, step: Int, done: List[U8]) List[U8] do
+  b = syntax.at(data, i)
+  if b == -1 do return done end
+  left = if i % width >= step do math.to_int(done[i - step]) else 0 end
+  beside(data, i + 1, width, step, lists.append(done, U8((b + left) % 256)))
+end
+
+fn png(data: Bytes, i: Int, width: Int, step: Int, above: List[U8], done: List[Bytes]) List[Bytes] do
+  kind = syntax.at(data, i)
+  if kind == -1 or i + 1 >= bytes.length(data) do return done end
+  raw = bytes.slice(data, i + 1, i + 1 + width)
+  row = if kind == 0 and bytes.length(raw) == width do bytes.to_list(raw) else png_row(raw, 0, width, step, kind, above, []) end
+  png(data, i + 1 + width, width, step, row, lists.append(done, bytes.from_list(row)))
+end
+
+fn png_row(raw: Bytes, i: Int, width: Int, step: Int, kind: Int, above: List[U8], done: List[U8]) List[U8] do
+  if i == width do return done end
+  b = math.max(syntax.at(raw, i), 0)
+  up = math.to_int(above[i])
+  left = if i >= step do math.to_int(done[i - step]) else 0 end
+  guess = match kind do
+    1 -> left
+    2 -> up
+    3 -> (left + up) / 2
+    4 -> nearest(left, up, if i >= step do math.to_int(above[i - step]) else 0 end)
+    _ -> 0
+  end
+  png_row(raw, i + 1, width, step, kind, above, lists.append(done, U8((b + guess) % 256)))
+end
+
+fn nearest(a: Int, b: Int, c: Int) Int do
+  p = a + b - c
+  x, y, z = (math.abs(p - a), math.abs(p - b), math.abs(p - c))
+  if x <= y and x <= z do a elsif y <= z do b else c end
+end

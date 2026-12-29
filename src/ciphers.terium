@@ -1,0 +1,255 @@
+# What the passwords of PDF files need. The old methods are not safe, and only here to read what exists.
+
+import bytes
+import lists
+import math
+
+FULL = 4_294_967_295
+
+fn both(a: Int, b: Int) Int, do: math.bit_and(a, b)
+fn xor(a: Int, b: Int) Int, do: math.bit_xor(a, b)
+fn turn(a: Int, by: Int) Int, do: both(math.shift_left(a, by), FULL) + math.shift_right(a, 32 - by)
+
+# ---- RC4
+
+pub fn rc4(key: Bytes, data: Bytes) Bytes do
+  size = bytes.length(key)
+  if size == 0 do return data end
+  words = lists.map(bytes.to_list(key), b -> math.to_int(b))
+  start, _ = lists.reduce(0..255, (lists.map(0..255, i -> i), 0), (so_far, i) -> do
+    box, j = so_far
+    j = (j + box[i] + words[i % size]) % 256
+    (swapped(box, i, j), j)
+  end)
+  bytes.from_list(rc4_from(bytes.to_list(data), 0, start, 0, []))
+end
+
+fn swapped(box: List[Int], i: Int, j: Int) List[Int] do
+  one, other = (box[i], box[j])
+  lists.put(lists.put(box, i, other), j, one)
+end
+
+fn rc4_from(data: List[U8], at: Int, box: List[Int], j: Int, done: List[U8]) List[U8] do
+  if at == lists.length(data) do return done end
+  i = (at + 1) % 256
+  one = box[i]
+  j = (j + one) % 256
+  other = box[j]
+  box = lists.put(lists.put(box, i, other), j, one)
+  rc4_from(data, at + 1, box, j, lists.append(done, U8(xor(math.to_int(data[at]), box[(one + other) % 256]))))
+end
+
+# ---- MD5
+
+TURNS = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21]
+SINES = lists.map(1..64, i -> math.floor(math.abs(math.sin(math.to_float(i))) * 4_294_967_296.0))
+
+pub fn md5(data: Bytes) Bytes do
+  size = bytes.length(data)
+  zeros = math.mod(55 - size, 64)
+  all = data + b"\x80" + bytes.from_list(lists.repeat(U8(0), zeros)) + bytes.from_list(lists.map(0..7, i -> U8(size * 8 / math.shift_left(1, 8 * i) % 256)))
+  a, b, c, d = lists.reduce(0..(bytes.length(all) / 64 - 1), (1_732_584_193, 4_023_233_417, 2_562_383_102, 271_733_878), (sums, block) -> do
+    words = lists.map(0..15, i -> little(all, block * 64 + i * 4))
+    a, b, c, d = sums
+    p, q, r, s = md5_from(words, 0, a, b, c, d)
+    (both(a + p, FULL), both(b + q, FULL), both(c + r, FULL), both(d + s, FULL))
+  end)
+  bytes.from_list(lists.flat_map([a, b, c, d], n -> [U8(n % 256), U8(n / 256 % 256), U8(n / 65_536 % 256), U8(n / 16_777_216)]))
+end
+
+fn md5_from(words: List[Int], i: Int, a: Int, b: Int, c: Int, d: Int) (Int, Int, Int, Int) do
+  if i == 64 do return (a, b, c, d) end
+  f, g = match i / 16 do
+    0 -> (xor(d, both(b, xor(c, d))), i)
+    1 -> (xor(c, both(d, xor(b, c))), (5 * i + 1) % 16)
+    2 -> (xor(b, xor(c, d)), (3 * i + 5) % 16)
+    _ -> (xor(c, math.bit_or(b, FULL - d)), 7 * i % 16)
+  end
+  sum = both(a + f + SINES[i] + words[g], FULL)
+  md5_from(words, i + 1, d, both(b + turn(sum, TURNS[i / 16 * 4 + i % 4]), FULL), b, c)
+end
+
+fn byte(data: Bytes, i: Int) Int do
+  match bytes.at(data, i) do
+    Some(b) -> math.to_int(b)
+    None -> 0
+  end
+end
+
+fn little(data: Bytes, i: Int) Int, do: byte(data, i) + byte(data, i + 1) * 256 + byte(data, i + 2) * 65_536 + byte(data, i + 3) * 16_777_216
+
+fn big(data: Bytes, i: Int) Int, do: byte(data, i) * 16_777_216 + byte(data, i + 1) * 65_536 + byte(data, i + 2) * 256 + byte(data, i + 3)
+
+# ---- AES
+
+# Multiplying in the field of AES is adding the logarithms.
+POWERS = lists.scan(1..255, 1, (n, _) -> xor(double(n), n))
+LOGS = lists.reduce(lists.enumerate(lists.take(POWERS, 254)), lists.repeat(0, 256), (all, pair) -> lists.put(all, pair[1], pair[0] + 1))
+
+fn double(n: Int) Int, do: if n >= 128 do xor(n * 2, 283) else n * 2 end
+
+fn power(n: Int) Int, do: if n % 255 == 0 do 1 else POWERS[n % 255 - 1] end
+
+fn times(a: Int, b: Int) Int, do: if a == 0 or b == 0 do 0 else power(LOGS[a] + LOGS[b]) end
+
+BOX = lists.map(0..255, n -> do
+  one = if n == 0 do 0 else power(255 - LOGS[n]) end
+  bits = i -> both(math.shift_left(one, i), 255) + math.shift_right(one, 8 - i)
+  xor(xor(xor(xor(one, bits(1)), xor(bits(2), bits(3))), bits(4)), 99)
+end)
+BACK = lists.reduce(0..255, lists.repeat(0, 256), (all, n) -> lists.put(all, BOX[n], n))
+
+fn word(a: Int, b: Int, c: Int, d: Int) Int, do: a * 16_777_216 + b * 65_536 + c * 256 + d
+
+E0 = lists.map(BOX, s -> word(times(s, 2), s, s, times(s, 3)))
+E1 = lists.map(E0, w -> turn(w, 24))
+E2 = lists.map(E0, w -> turn(w, 16))
+E3 = lists.map(E0, w -> turn(w, 8))
+D0 = lists.map(BACK, s -> word(times(s, 14), times(s, 9), times(s, 13), times(s, 11)))
+D1 = lists.map(D0, w -> turn(w, 24))
+D2 = lists.map(D0, w -> turn(w, 16))
+D3 = lists.map(D0, w -> turn(w, 8))
+
+fn one(w: Int) Int, do: math.shift_right(w, 24)
+fn two(w: Int) Int, do: both(math.shift_right(w, 16), 255)
+fn three(w: Int) Int, do: both(math.shift_right(w, 8), 255)
+fn four(w: Int) Int, do: both(w, 255)
+
+fn boxed(w: Int) Int, do: word(BOX[one(w)], BOX[two(w)], BOX[three(w)], BOX[four(w)])
+
+fn schedule(key: Bytes) List[Int] do
+  # A broken file can have a key of any length.
+  length = if bytes.length(key) <= 16 do 16 else 32 end
+  key = bytes.slice(key + bytes.from_list(lists.repeat(U8(0), 32)), 0, length)
+  size = bytes.length(key) / 4
+  words = lists.map(0..(size - 1), i -> big(key, i * 4))
+  lists.reduce(size..(4 * size + 27), words, (all, i) -> do
+    last = all[i - 1]
+    more = if i % size == 0 do
+      xor(boxed(turn(last, 8)), power(25 * (i / size - 1)) * 16_777_216)
+    elsif size > 6 and i % size == 4 do
+      boxed(last)
+    else
+      last
+    end
+    lists.append(all, xor(all[i - size], more))
+  end)
+end
+
+## Encrypts whole blocks of 16 bytes with AES in CBC mode.
+pub fn aes_encrypt(key: Bytes, start: Bytes, data: Bytes) Bytes do
+  keys = schedule(key)
+  bytes.from_list(encrypt_from(keys, lists.length(keys) / 4 - 1, data, 0, big(start, 0), big(start, 4), big(start, 8), big(start, 12), []))
+end
+
+fn encrypt_from(keys: List[Int], rounds: Int, data: Bytes, i: Int, a: Int, b: Int, c: Int, d: Int, done: List[U8]) List[U8] do
+  if i + 16 > bytes.length(data) do return done end
+  a, b, c, d = forth(keys, rounds, 1, xor(xor(a, big(data, i)), keys[0]), xor(xor(b, big(data, i + 4)), keys[1]), xor(xor(c, big(data, i + 8)), keys[2]), xor(xor(d, big(data, i + 12)), keys[3]))
+  encrypt_from(keys, rounds, data, i + 16, a, b, c, d, done |> put(a) |> put(b) |> put(c) |> put(d))
+end
+
+fn put(done: List[U8], w: Int) List[U8], do: done |> lists.append(U8(one(w))) |> lists.append(U8(two(w))) |> lists.append(U8(three(w))) |> lists.append(U8(four(w)))
+
+fn forth(keys: List[Int], rounds: Int, r: Int, a: Int, b: Int, c: Int, d: Int) (Int, Int, Int, Int) do
+  k = r * 4
+  if r == rounds do
+    last = (w, x, y, z, key) -> xor(word(BOX[one(w)], BOX[two(x)], BOX[three(y)], BOX[four(z)]), key)
+    return (last(a, b, c, d, keys[k]), last(b, c, d, a, keys[k + 1]), last(c, d, a, b, keys[k + 2]), last(d, a, b, c, keys[k + 3]))
+  end
+  forth(keys, rounds, r + 1, mixed(a, b, c, d, keys[k]), mixed(b, c, d, a, keys[k + 1]), mixed(c, d, a, b, keys[k + 2]), mixed(d, a, b, c, keys[k + 3]))
+end
+
+fn mixed(a: Int, b: Int, c: Int, d: Int, key: Int) Int, do: xor(xor(xor(E0[one(a)], E1[two(b)]), xor(E2[three(c)], E3[four(d)])), key)
+
+## Decrypts AES in CBC mode. The first 16 bytes are the start, and the end is filled up as in PKCS 7.
+pub fn aes_decrypt(key: Bytes, data: Bytes) Bytes do
+  all = aes_decrypt(key, bytes.slice(data, 0, 16), bytes.slice(data, 16, bytes.length(data)))
+  size = bytes.length(all)
+  extra = byte(all, size - 1)
+  if extra >= 1 and extra <= 16 do bytes.slice(all, 0, size - extra) else all end
+end
+
+## Decrypts whole blocks, and leaves the end as it is.
+pub fn aes_decrypt(key: Bytes, start: Bytes, data: Bytes) Bytes do
+  keys = schedule(key)
+  rounds = lists.length(keys) / 4 - 1
+  # The keys of the rounds in the middle are mixed once, instead of every block.
+  keys = lists.map(lists.enumerate(keys), (i, w) -> if i < 4 or i >= rounds * 4 do w else xor(xor(D0[BOX[one(w)]], D1[BOX[two(w)]]), xor(D2[BOX[three(w)]], D3[BOX[four(w)]])) end)
+  bytes.from_list(decrypt_from(keys, rounds, data, 0, big(start, 0), big(start, 4), big(start, 8), big(start, 12), []))
+end
+
+fn decrypt_from(keys: List[Int], rounds: Int, data: Bytes, i: Int, a: Int, b: Int, c: Int, d: Int, done: List[U8]) List[U8] do
+  if i + 16 > bytes.length(data) do return done end
+  w, x, y, z = (big(data, i), big(data, i + 4), big(data, i + 8), big(data, i + 12))
+  k = rounds * 4
+  p, q, r, s = backwards(keys, rounds - 1, xor(w, keys[k]), xor(x, keys[k + 1]), xor(y, keys[k + 2]), xor(z, keys[k + 3]))
+  decrypt_from(keys, rounds, data, i + 16, w, x, y, z, done |> put(xor(p, a)) |> put(xor(q, b)) |> put(xor(r, c)) |> put(xor(s, d)))
+end
+
+fn backwards(keys: List[Int], r: Int, a: Int, b: Int, c: Int, d: Int) (Int, Int, Int, Int) do
+  k = r * 4
+  if r == 0 do
+    last = (w, x, y, z, key) -> xor(word(BACK[one(w)], BACK[two(x)], BACK[three(y)], BACK[four(z)]), key)
+    return (last(a, d, c, b, keys[0]), last(b, a, d, c, keys[1]), last(c, b, a, d, keys[2]), last(d, c, b, a, keys[3]))
+  end
+  backwards(keys, r - 1, unmixed(a, d, c, b, keys[k]), unmixed(b, a, d, c, keys[k + 1]), unmixed(c, b, a, d, keys[k + 2]), unmixed(d, c, b, a, keys[k + 3]))
+end
+
+fn unmixed(a: Int, b: Int, c: Int, d: Int, key: Int) Int, do: xor(xor(xor(D0[one(a)], D1[two(b)]), xor(D2[three(c)], D3[four(d)])), key)
+
+# ---- SHA-384, which only the newest files need
+
+MOST_64: U64 = 18_446_744_073_709_551_615
+
+fn plus(a: U64, b: U64) U64, do: if a > MOST_64 - b do a - (MOST_64 - b) - 1 else a + b end
+
+fn turned(a: U64, by: Int) U64, do: math.bit_or(math.shift_right(a, by), math.shift_left(a, 64 - by))
+
+pub fn sha384(data: Bytes) Bytes do
+  size = bytes.length(data)
+  all = data + b"\x80" + bytes.from_list(lists.repeat(U8(0), math.mod(111 - size, 128) + 8)) + bytes.from_list(lists.map(0..7, i -> U8(size * 8 / math.shift_left(1, 56 - 8 * i) % 256)))
+  sums = lists.reduce(0..(bytes.length(all) / 128 - 1), START, (sums, block) -> do
+    first = lists.map(0..15, i -> lists.reduce(0..7, U64(0), (sum, k) -> sum * 256 + U64(byte(all, block * 128 + i * 8 + k))))
+    words = lists.reduce(16..79, first, (all, i) -> do
+      x, y = (all[i - 15], all[i - 2])
+      small = math.bit_xor(math.bit_xor(turned(x, 1), turned(x, 8)), math.shift_right(x, 7))
+      large = math.bit_xor(math.bit_xor(turned(y, 19), turned(y, 61)), math.shift_right(y, 6))
+      lists.append(all, plus(plus(all[i - 16], small), plus(all[i - 7], large)))
+    end)
+    lists.map(lists.zip(sums, sha_from(words, 0, sums[0], sums[1], sums[2], sums[3], sums[4], sums[5], sums[6], sums[7])), pair -> plus(pair[0], pair[1]))
+  end)
+  bytes.from_list(lists.flat_map(lists.take(sums, 6), n -> lists.map(0..7, i -> U8(math.shift_right(n, 56 - 8 * i) % 256))))
+end
+
+fn sha_from(words: List[U64], i: Int, a: U64, b: U64, c: U64, d: U64, e: U64, f: U64, g: U64, h: U64) List[U64] do
+  if i == 80 do return [a, b, c, d, e, f, g, h] end
+  chosen = math.bit_xor(g, math.bit_and(e, math.bit_xor(f, g)))
+  one = plus(plus(plus(h, math.bit_xor(math.bit_xor(turned(e, 14), turned(e, 18)), turned(e, 41))), plus(chosen, ROUNDS[i])), words[i])
+  most = math.bit_or(math.bit_and(a, b), math.bit_and(c, math.bit_or(a, b)))
+  two = plus(math.bit_xor(math.bit_xor(turned(a, 28), turned(a, 34)), turned(a, 39)), most)
+  sha_from(words, i + 1, plus(one, two), a, b, c, plus(d, one), e, f, g)
+end
+
+START: List[U64] = [14680500436340154072, 7105036623409894663, 10473403895298186519, 1526699215303891257, 7436329637833083697, 10282925794625328401, 15784041429090275239, 5167115440072839076]
+ROUNDS: List[U64] = [
+  4794697086780616226, 8158064640168781261, 13096744586834688815, 16840607885511220156,
+  4131703408338449720, 6480981068601479193, 10538285296894168987, 12329834152419229976,
+  15566598209576043074, 1334009975649890238, 2608012711638119052, 6128411473006802146,
+  8268148722764581231, 9286055187155687089, 11230858885718282805, 13951009754708518548,
+  16472876342353939154, 17275323862435702243, 1135362057144423861, 2597628984639134821,
+  3308224258029322869, 5365058923640841347, 6679025012923562964, 8573033837759648693,
+  10970295158949994411, 12119686244451234320, 12683024718118986047, 13788192230050041572,
+  14330467153632333762, 15395433587784984357, 489312712824947311, 1452737877330783856,
+  2861767655752347644, 3322285676063803686, 5560940570517711597, 5996557281743188959,
+  7280758554555802590, 8532644243296465576, 9350256976987008742, 10552545826968843579,
+  11727347734174303076, 12113106623233404929, 14000437183269869457, 14369950271660146224,
+  15101387698204529176, 15463397548674623760, 17586052441742319658, 1182934255886127544,
+  1847814050463011016, 2177327727835720531, 2830643537854262169, 3796741975233480872,
+  4115178125766777443, 5681478168544905931, 6601373596472566643, 7507060721942968483,
+  8399075790359081724, 8693463985226723168, 9568029438360202098, 10144078919501101548,
+  10430055236837252648, 11840083180663258601, 13761210420658862357, 14299343276471374635,
+  14566680578165727644, 15097957966210449927, 16922976911328602910, 17689382322260857208,
+  500013540394364858, 748580250866718886, 1242879168328830382, 1977374033974150939,
+  2944078676154940804, 3659926193048069267, 4368137639120453308, 4836135668995329356,
+  5532061633213252278, 6448918945643986474, 6902733635092675308, 7801388544844847127,
+]
