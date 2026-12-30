@@ -1,19 +1,19 @@
-# tm-pdf
+# eciton-pdf
 
-Reads the text of PDF files and where on the page it stands, for [Tetramorium](https://github.com/bllyanos/tetramorium-lang):
+Reads the text of PDF files and where on the page it stands, for [Eciton](https://github.com/bllyanos/eciton-lang):
 for bank statements, invoices and everything else that a program has to understand.
 
-**Status: experimental**, like Tetramorium itself. The API can change with every version. It needs Tetramorium 0.8.
+**Status: experimental**, like Eciton itself. The API can change with every version. It needs Eciton 0.8.
 
 ## Installation
 
 ```sh
-terium add github.com/bllyanos/tm-pdf
+eciton add github.com/bllyanos/eciton-pdf
 ```
 
 ## Usage
 
-```terium
+```eciton
 import files
 import io
 import lists
@@ -48,7 +48,7 @@ Every word has its place and its size in points, and the name of its font.
 A PDF does not know what a table is. For one with empty cells, like the columns for debit and credit, use `columns` with the places between them. They
 are the same for all files of the same bank:
 
-```terium
+```eciton
 import lists
 import pdf
 import regex
@@ -90,7 +90,7 @@ also those in the file itself.
 ## Development
 
 ```sh
-terium test
+eciton test
 ```
 
 `tests/make.py` makes the statements in `tests/files`. The text was also compared with that of Poppler for the 1,136 files with which

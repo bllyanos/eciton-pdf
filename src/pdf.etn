@@ -1,7 +1,7 @@
 # Reads the text of PDF files, and where on the page it stands: for bank statements, invoices and everything else that a
 # program has to understand.
 #
-# ```terium
+# ```eciton
 # #| import files
 # #| import pdf
 # #| fn work() Result[Void, String] do
@@ -143,7 +143,7 @@ end
 ## Sorts the words of a line into columns. `edges` are the places between them, so there is one column more than edges, and one without words
 ## is `""`. A word belongs to the column in which its middle is.
 ##
-## ```terium
+## ```eciton
 ## #| import pdf
 ## line = pdf.Line(words: [pdf.Word(text: "Tea", x: 20.0, y: 0.0, width: 15.0, height: 9.0), pdf.Word(text: "2.50", x: 220.0, y: 0.0, width: 15.0, height: 9.0)])
 ## pdf.columns(line, [100.0, 200.0])  # => ["Tea", "", "2.50"]
