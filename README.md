@@ -1,4 +1,4 @@
-# tetramorium-pdf
+# tm-pdf
 
 Reads the text of PDF files and where on the page it stands, for [Tetramorium](https://github.com/bllyanos/tetramorium-lang):
 for bank statements, invoices and everything else that a program has to understand.
@@ -8,7 +8,7 @@ for bank statements, invoices and everything else that a program has to understa
 ## Installation
 
 ```sh
-terium add github.com/bllyanos/tetramorium-pdf
+terium add github.com/bllyanos/tm-pdf
 ```
 
 ## Usage
