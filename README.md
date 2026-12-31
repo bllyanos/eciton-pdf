@@ -3,7 +3,7 @@
 Reads the text of PDF files and where on the page it stands, for [Eciton](https://github.com/bllyanos/eciton-lang):
 for bank statements, invoices and everything else that a program has to understand.
 
-**Status: experimental**, like Eciton itself. The API can change with every version. It needs Eciton 0.8.
+**Status: experimental**, like Eciton itself. The API can change with every version. It needs Eciton 0.9.
 
 ## Installation
 
