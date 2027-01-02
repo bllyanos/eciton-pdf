@@ -1,7 +1,7 @@
 [package]
 name = "pdf"
-version = "0.5.0"
-eciton = "0.12"
+version = "0.6.0"
+eciton = "0.13"
 description = "Reads the text of PDF files with its positions, lines and columns, for Eciton"
 license = "MIT OR Apache-2.0"
 repository = "github.com/bllyanos/eciton-pdf"
